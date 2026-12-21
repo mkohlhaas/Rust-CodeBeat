@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="rustGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF9E2C"/>
+      <stop offset="50%" stop-color="#E85A19"/>
+      <stop offset="100%" stop-color="#B5380C"/>
+    </linearGradient>
+    <linearGradient id="rustGradVert" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFA733"/>
+      <stop offset="65%" stop-color="#E65717"/>
+      <stop offset="100%" stop-color="#A8320A"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded Square Dark Charcoal Badge -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#181A1F"/>
+
+  <!-- Scaled & Centered Emblem -->
+  <g transform="translate(32, 32) scale(0.115)">
+    <!-- Left Angle Bracket '<' -->
+    <path d="M -125 -95 L -215 0 L -125 95 L -125 62 L -182 0 L -125 -62 Z" fill="url(#rustGrad)"/>
+
+    <!-- Right Angle Bracket '>' -->
+    <path d="M 125 -95 L 215 0 L 125 95 L 125 62 L 182 0 L 125 -62 Z" fill="url(#rustGrad)"/>
+
+    <!-- Left Sequencer Bars (thickened slightly for small-size legibility) -->
+    <rect x="-132" y="-26" width="14" height="52" rx="7" fill="url(#rustGradVert)"/>
+    <rect x="-106" y="-50" width="14" height="100" rx="7" fill="url(#rustGradVert)"/>
+    <rect x="-80" y="-32" width="14" height="64" rx="7" fill="url(#rustGradVert)"/>
+
+    <!-- Right Sequencer Bars -->
+    <rect x="34" y="-36" width="14" height="72" rx="7" fill="url(#rustGradVert)"/>
+    <rect x="60" y="-18" width="14" height="36" rx="7" fill="url(#rustGradVert)"/>
+
+    <!-- Gear Arc on Right of Note -->
+    <g fill="url(#rustGrad)">
+      <path d="M 18 -96 A 98 98 0 0 1 18 96 L 18 72 A 74 74 0 0 0 18 -72 Z"/>
+      <rect x="36" y="-110" width="20" height="24" rx="3" transform="rotate(16 0 0)"/>
+      <rect x="74" y="-84" width="20" height="24" rx="3" transform="rotate(42 0 0)"/>
+      <rect x="96" y="-44" width="20" height="24" rx="3" transform="rotate(68 0 0)"/>
+      <rect x="102" y="2" width="20" height="24" rx="3" transform="rotate(94 0 0)"/>
+      <rect x="90" y="46" width="20" height="24" rx="3" transform="rotate(120 0 0)"/>
+      <rect x="64" y="80" width="20" height="24" rx="3" transform="rotate(146 0 0)"/>
+    </g>
+
+    <!-- Musical Note -->
+    <g fill="url(#rustGradVert)">
+      <path d="M -10 -138 C 25 -124 54 -96 60 -60 C 44 -78 24 -88 14 -90 L 14 85 L -10 85 Z"/>
+      <ellipse cx="-44" cy="88" rx="48" ry="35" transform="rotate(-24 -44 88)"/>
+    </g>
+  </g>
+</svg>
