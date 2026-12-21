@@ -1,0 +1,15 @@
+[package]
+name = "clap-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clack-host = "0.2"
+clack-common = "0.2"
+clack-extensions = { version = "0.2", features = [
+    "clack-host",
+    "audio-ports",
+    "note-ports",
+    "log",
+] }

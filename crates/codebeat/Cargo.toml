@@ -1,0 +1,9 @@
+[package]
+name = "codebeat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap-host = { path = "../clap-host" }
+jack = "0.14"
