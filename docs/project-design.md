@@ -128,7 +128,7 @@ pub struct HostProfile {
 }
 ```
 
-- **Measurement.** Offline-render the plugin and sweep the gap `k` between two note-ons; `Δ(k)` is a staircase whose first step is `grid`. Attack shape and latency cancel because both onsets share them. The probe is asserted against ground truth: Surge XT must measure `grid = 32`, `StreamStart`, `Floor`.
+- **Measurement.** Offline-render the plugin and sweep the gap `k` between two note-ons; `Δ(k)` is a staircase whose first step is `grid`. Attack shape and latency cancel because both onsets share them. A second pass uses a block size coprime with the measured grid to distinguish `StreamStart` from `BlockStart`. The probe is asserted against ground truth: Surge XT must measure `grid = 32`, `StreamStart`, `Floor`; Dexed measures `grid = 64`, `StreamStart`, `Ceil`.
 - **Storage.** Keyed by `clap_plugin_descriptor.id` + version and cached in `~/.cache/codebeat/profiles.toml`. A hand-written override may live in `~/.config/codebeat/profiles.toml` and is logged when it wins. Profiles are machine state and never part of the project YAML.
 - **Compensation.** Default policy is per-track `never_early`: event stamps are pre-rounded up to `grid`, so a plugin that floors lands exactly on the requested frame. `nearest` is the opt-out. Without this, two tracks on different plugins drift apart by up to one grid.
 
@@ -424,7 +424,7 @@ Patch files are decoded into opaque bytes before `load_state`; the host only cal
 
 ### M2 — Probe and quantization profile
 - `codebeat probe <bundle>`: offline render, sweep the gap between two note-ons, measure `HostProfile`
-- Asserted against ground truth: Surge XT = 32 / StreamStart / Floor; Dexed as the likely sample-exact case
+- Asserted against ground truth: Surge XT = 32 / StreamStart / Floor; Dexed = 64 / StreamStart / Ceil (measured, not sample-exact)
 - Cache `~/.cache/codebeat/profiles.toml`; `never_early` compensation applied at scheduling time
 - Runs in CI (no JACK, no real-time thread)
 

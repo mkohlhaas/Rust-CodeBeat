@@ -107,6 +107,13 @@ impl ClapPluginSession {
         &self.layout
     }
 
+    /// Records the measured or cached behaviour profile for this session.
+    ///
+    /// The profile is copied into processors returned by [`Self::start`].
+    pub fn set_profile(&mut self, profile: HostProfile) {
+        self.profile = profile;
+    }
+
     /// Activates and starts processing, returning the audio-thread handle.
     pub fn start(&mut self) -> Result<ClapPluginProcessor, ClapHostError> {
         let config = self.config;

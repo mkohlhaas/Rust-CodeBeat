@@ -1,11 +1,17 @@
 use clap_host::{
-    AudioBuffers, AudioConfig, AudioError, ClapPluginProcessor, ClapPluginSession,
-    PluginProcessor, ScheduledEvent,
+    Anchor, AudioBuffers, AudioConfig, AudioError, ClapPluginProcessor, ClapPluginSession,
+    HostProfile, PluginProcessor, Rounding, ScheduledEvent,
 };
+use profiles::{ProfileSource, ProfileStore};
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
+use timing::{TimingPolicy, compensate_frame};
+
+mod probe;
+mod profiles;
+mod timing;
 
 const MAX_FRAMES: u32 = 4096;
 const MIN_FRAMES: u32 = 32;
@@ -15,6 +21,17 @@ struct PlayArgs {
     plugin_id: Option<String>,
     duration: Option<f64>,
     no_connect: bool,
+    timing_policy: TimingPolicy,
+}
+
+struct ProbeArgs {
+    bundle: PathBuf,
+    plugin_id: Option<String>,
+}
+
+enum Command {
+    Play(PlayArgs),
+    Probe(ProbeArgs),
 }
 
 fn main() {
@@ -25,7 +42,36 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let args = parse_args()?;
+    match parse_args()? {
+        Command::Play(args) => run_play(args),
+        Command::Probe(args) => run_probe(args),
+    }
+}
+
+fn run_probe(args: ProbeArgs) -> Result<(), Box<dyn Error>> {
+    let outcome = probe::probe_bundle(&args.bundle, args.plugin_id.as_deref())?;
+    println!(
+        "{} [{}] v{}",
+        outcome.plugin_name, outcome.plugin_id, outcome.plugin_version
+    );
+    println!("measured profile: {}", profile_summary(&outcome.profile));
+
+    let mut store = ProfileStore::load_default()?;
+    store.cache_profile(&outcome.plugin_id, &outcome.plugin_version, outcome.profile)?;
+    println!("cached in {}", store.cache_path().display());
+
+    if let Some(resolved) = store.resolve(&outcome.plugin_id, &outcome.plugin_version)
+        && matches!(resolved.source, ProfileSource::Override(_))
+    {
+        println!(
+            "effective profile (override): {}",
+            profile_summary(&resolved.profile)
+        );
+    }
+    Ok(())
+}
+
+fn run_play(args: PlayArgs) -> Result<(), Box<dyn Error>> {
     let config = AudioConfig {
         sample_rate: 48_000.0,
         min_frames_count: MIN_FRAMES,
@@ -41,11 +87,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         ..config
     };
 
-    let mut session = ClapPluginSession::load(
-        &args.bundle,
-        args.plugin_id.as_deref(),
-        config,
-    )?;
+    let mut session = ClapPluginSession::load(&args.bundle, args.plugin_id.as_deref(), config)?;
 
     eprintln!(
         "loaded {} [{}] v{}",
@@ -66,10 +108,35 @@ fn run() -> Result<(), Box<dyn Error>> {
         session.layout().note_inputs.len(),
     );
 
+    let store = ProfileStore::load_default()?;
+    let profile = match store.resolve(session.plugin_id(), session.plugin_version()) {
+        Some(resolved) => {
+            eprintln!(
+                "profile: {} ({})",
+                profile_summary(&resolved.profile),
+                source_label(&resolved.source)
+            );
+            resolved.profile
+        }
+        None => {
+            eprintln!(
+                "warning: no cached profile for {}@{}; assuming sample-exact (run `codebeat probe` to measure)",
+                session.plugin_id(),
+                session.plugin_version()
+            );
+            HostProfile::default()
+        }
+    };
+    session.set_profile(profile);
+
     let out_l = client.register_port("out_l", jack::AudioOut::default())?;
     let out_r = client.register_port("out_r", jack::AudioOut::default())?;
 
-    let events = note_sequence(u64::from(sample_rate));
+    let mut events = note_sequence(u64::from(sample_rate));
+    for event in &mut events {
+        event.frame = compensate_frame(event.frame, &profile, args.timing_policy);
+    }
+    events.sort_by_key(|event| event.frame);
     let sequence_end_secs = events
         .iter()
         .map(|e| e.frame as f64 / f64::from(sample_rate))
@@ -119,29 +186,31 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn parse_args() -> Result<PlayArgs, Box<dyn Error>> {
+fn parse_args() -> Result<Command, Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let Some(command) = args.next() else {
-        return Err(cli_error(
-            "usage: codebeat play --bundle <path> [--plugin-id <id>] [--duration <secs>] [--no-connect]",
-        ));
+        return Err(cli_error(&usage()));
     };
-    if command == "--help" || command == "-h" {
-        println!(
-            "usage: codebeat play --bundle <path> [--plugin-id <id>] [--duration <secs>] [--no-connect]"
-        );
-        std::process::exit(0);
+    match command.as_str() {
+        "--help" | "-h" => {
+            println!("{}", usage());
+            std::process::exit(0);
+        }
+        "play" => Ok(Command::Play(parse_play_args(args)?)),
+        "probe" => Ok(Command::Probe(parse_probe_args(args)?)),
+        other => Err(cli_error(&format!(
+            "unknown command {other:?}; expected `play` or `probe`"
+        ))),
     }
-    if command != "play" {
-        return Err(cli_error(&format!(
-            "unknown command {command:?}; expected `play`"
-        )));
-    }
+}
 
+fn parse_play_args(args: impl Iterator<Item = String>) -> Result<PlayArgs, Box<dyn Error>> {
+    let mut args = args;
     let mut bundle: Option<PathBuf> = None;
     let mut plugin_id: Option<String> = None;
     let mut duration: Option<f64> = None;
     let mut no_connect = false;
+    let mut timing_policy = TimingPolicy::default();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -170,6 +239,16 @@ fn parse_args() -> Result<PlayArgs, Box<dyn Error>> {
             "--no-connect" => {
                 no_connect = true;
             }
+            "--timing-policy" | "--timing" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--timing-policy requires a value"))?;
+                timing_policy = value.parse().map_err(|msg: String| cli_error(&msg))?;
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
             other => {
                 return Err(cli_error(&format!("unknown argument {other:?}")));
             }
@@ -182,11 +261,86 @@ fn parse_args() -> Result<PlayArgs, Box<dyn Error>> {
         plugin_id,
         duration,
         no_connect,
+        timing_policy,
     })
 }
 
+fn parse_probe_args(args: impl Iterator<Item = String>) -> Result<ProbeArgs, Box<dyn Error>> {
+    let mut args = args;
+    let mut bundle: Option<PathBuf> = None;
+    let mut plugin_id: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--plugin-id" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--plugin-id requires a value"))?;
+                plugin_id = Some(value);
+            }
+            "--bundle" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--bundle requires a path"))?;
+                bundle = Some(PathBuf::from(value));
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other if other.starts_with("--") => {
+                return Err(cli_error(&format!("unknown argument {other:?}")));
+            }
+            other => {
+                if bundle.is_some() {
+                    return Err(cli_error(&format!("unexpected argument {other:?}")));
+                }
+                bundle = Some(PathBuf::from(other));
+            }
+        }
+    }
+
+    let bundle = bundle.ok_or_else(|| cli_error("probe requires a bundle path"))?;
+    Ok(ProbeArgs { bundle, plugin_id })
+}
+
+fn usage() -> String {
+    [
+        "usage:",
+        "  codebeat play --bundle <path> [--plugin-id <id>] [--duration <secs>] [--no-connect] [--timing-policy <never-early|nearest>]",
+        "  codebeat probe <bundle> [--plugin-id <id>]",
+    ]
+    .join("\n")
+}
+
 fn cli_error(message: &str) -> Box<dyn Error> {
-    Box::new(io::Error::new(io::ErrorKind::InvalidInput, message.to_string()))
+    Box::new(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        message.to_string(),
+    ))
+}
+
+fn profile_summary(profile: &HostProfile) -> String {
+    let grid = profile
+        .grid
+        .map_or_else(|| "none".to_string(), |grid| grid.to_string());
+    let anchor = match profile.anchor {
+        Anchor::StreamStart => "stream_start",
+        Anchor::BlockStart => "block_start",
+    };
+    let round = match profile.round {
+        Rounding::Floor => "floor",
+        Rounding::Ceil => "ceil",
+        Rounding::Nearest => "nearest",
+    };
+    format!("grid={grid} anchor={anchor} round={round}")
+}
+
+fn source_label(source: &ProfileSource) -> String {
+    match source {
+        ProfileSource::Cache(path) => format!("cached in {}", path.display()),
+        ProfileSource::Override(path) => format!("override in {}", path.display()),
+    }
 }
 
 fn note_sequence(sample_rate: u64) -> Vec<ScheduledEvent> {
