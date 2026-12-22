@@ -546,7 +546,7 @@ In the normal workflow the application opens the TUI control panel automatically
 - Typed project model (session, mixer, tracks, clips, scenes) parsed with source spans
 - Structural/semantic validation: required fields, duplicate names, unknown track/clip/scene references
 - Shared diagnostic type with byte spans and a UTF-16 conversion helper for LSP
-- `codebeat validate project.cbeat` exits nonzero on errors and prints spans; syntax/structure only (plugin-catalog checks land in M6)
+- `codebeat validate project.cbeat` (offline CLI helper, not the normal Neovim entry point) exits nonzero on errors and prints spans; M5 covers static syntax/structure/reference validation, and M6 extends the same validator/command with plugin-catalog parameter checks
 - Fixture tests for valid/invalid projects
 
 ### M6 — Parameter bindings and catalog
