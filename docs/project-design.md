@@ -9,9 +9,9 @@
 
 ## 1. What it is
 
-A headless-capable, YAML-driven music engine. The user edits a single project YAML file (e.g. `arrangement.yaml`) in Neovim. A Rust daemon watches the file, compiles and validates it, and applies changes at the next musical boundary without interrupting playback. The daemon drives one or more CLAP plugin instances through the same Rust process, mixing and outputting audio via JACK/PipeWire-jack.
+A headless-capable, YAML-driven live-coding music application. The user opens a project file (default extension `.cbeat`, YAML content) in Neovim. Neovim starts `codebeat`, and that process **is** the live-coding application: it speaks LSP to Neovim for diagnostics and language features while hosting the YAML compiler, fsnotify watcher, audio engine, and local control endpoint, and it opens the mandatory Rust TUI control panel in a terminal. Everything is inside this one application; there is no separate `lsp` mode or language-server-only command. The project file on disk is the source of truth; saving it triggers validation and applies valid changes at the next musical boundary without interrupting playback.
 
-The mandatory live UI is a Rust TUI that consumes host state directly in-process and controls playback. Neovim integration is an LSP server: it provides language intelligence (diagnostics, completion, hover, symbols, go-to-definition) for the project YAML, and does not host playback panels, highlights, keymaps, or buttons. Playback also runs fully headless.
+Because the LSP process is the application host, it stays available for the whole Neovim session. The TUI control panel attaches to the running engine and provides playback controls and live session state. The LSP protocol itself never controls playback; Neovim remains the code editor. `codebeat play project.cbeat` is a separate standalone playback mode for known-good projects, not the normal workflow.
 
 Everything is Rust: the audio host, the YAML compiler, the clip/pattern engine, the clock, the state machine, the CLI, the LSP server, and the TUI. No external control plane and no daemon written in another language. CLAP and JACK are C APIs, reached through `clack` and a JACK binding; the point is that no part of the project is written in a second language, not that the process never crosses an FFI boundary.
 
@@ -20,15 +20,20 @@ Everything is Rust: the audio host, the YAML compiler, the clip/pattern engine, 
 ## 2. Workflow
 
 ```
-edit the project YAML file in Neovim
+open project.cbeat in Neovim (filetype codebeat)
          │
-         ├─ LSP (stdio) → diagnostics, completion, hover on the current buffer
+         ├─ Neovim starts `codebeat` via native LSP (stdio)
+         │     = the application: LSP + compiler + watcher + audio engine
+         │     └─ opens Rust TUI control panel in a terminal
          │
-         ▼ save
-fsnotify detects save → debounce → compile + validate
+         ├─ didChange → diagnostics/completion/hover on unsaved buffer
+         │     (never affects audio; disk file remains source of truth)
+         │
+         ▼ save file on disk
+fsnotify/didSave → debounce → compile + validate
          │
          ├─ valid  → apply at next cycle boundary (session keeps playing)
-         └─ invalid → old session keeps playing; TUI shows the error location
+         └─ invalid → old session keeps playing; LSP + TUI show error location
          │
          ▼
 Rust clip compiler expands patterns → frame-stamped events → Rust host
@@ -37,54 +42,72 @@ Rust clip compiler expands patterns → frame-stamped events → Rust host
 Rust host renders CLAP plugins → JACK/PipeWire output
          │
          ▼
-Rust TUI (same process) reads host state and sends playback controls directly
+Rust TUI control panel attaches over local control socket → live controls
 ```
+
+### Invocation
+
+The **normal workflow** starts everything from Neovim: opening a project file launches the application via its LSP entry point.
+
+| Command | Role |
+|---|---|
+| `codebeat` | **Normal workflow.** Launched by Neovim when a `.cbeat` project file opens; one application process hosts the LSP server, watcher, compiler, audio engine, and TUI control panel |
+| `codebeat play project.cbeat` | Optional standalone playback of a known-good project; no Neovim, LSP, or TUI; not the normal workflow |
+| `codebeat validate project.cbeat` | One-shot offline validation, no audio |
+
+You just start `codebeat`; there is no `lsp` subcommand and no separate mode to remember. When Neovim starts it, the application speaks LSP over stdio while running the rest of the live-coding app. The app process stays available for the Neovim session: it does not exit on an invalid save, and it applies valid saves without restarting. Closing Neovim/the LSP session shuts down the engine and its TUI panel (or the app detaches/cleans them up).
 
 ### Daily use
 
-1. Open the project YAML file in Neovim. The LSP reports diagnostics and completions as you edit; unsaved edits do not affect playback.
-2. Edit clip notes/patterns (Scribbletune-style), scenes, track plugins, gain/pan.
-3. Save. The engine recompiles and applies changes at the next cycle boundary; invalid saves leave the old session playing.
-4. Watch the Rust TUI's Session grid and now-playing display to see what is active.
-5. Use the TUI's keys or clickable regions to launch scenes, play a clip or track, play/stop, adjust mix, and panic (all notes off).
+1. Open `project.cbeat` in Neovim. The configured filetype (`codebeat`) starts `codebeat`; the TUI control panel opens in a terminal and reads/plays the saved project.
+2. Edit clip notes/patterns (Scribbletune-style), scenes, tracks, parameters, gain/pan. The LSP reports diagnostics and completions on the buffer; unsaved edits never reach the audio engine.
+3. Save the file. The app's watcher and `didSave` feed a debounced compile + validate; valid changes are applied at the next cycle boundary, invalid saves leave the old session playing and show errors in the LSP and TUI.
+4. Watch the TUI's Session grid and now-playing display; use its keys or clickable regions to launch scenes, play a clip or track, play/stop, adjust mix, and panic.
 
-### Headless use
+### Standalone / headless use
 
-Run `codebeat play project.yaml` without any UI. It reads the project YAML file, starts the transport, and outputs audio. Control via direct function calls if run as a library, or via the CLI. There is no Unix socket or JSON state stream in v1; the interactive UI is the in-process TUI.
+`codebeat play project.cbeat` reads the project file and plays it without Neovim, LSP, or TUI; intended for known-good projects (for example from a shell script). `codebeat validate project.cbeat` checks a file offline. No editor-facing playback protocol or state stream exists in v1; the only IPC is the app's private local control channel to its TUI panel.
 
 ---
 
 ## 3. Architecture
 
 ```
+Neovim (filetype codebeat, project.cbeat)
+   │  LSP JSON-RPC over stdio
+   ▼
 ┌─────────────────────────────────────────────────────────────────────────────────┐
-│ codebeat process (CLI / TUI / headless engine)                                  │
+│ codebeat process (live-coding application: LSP + compiler + audio + control)    │
 │  ┌─────────────────┐  ┌──────────────────┐  ┌─────────────────────────────┐    │
-│  │ YAML compiler   │  │ Clip compiler    │  │ Musical clock / cycle state │    │
-│  │ + validator     │  │ (scribbletune)   │  │ + scene / arrangement state │    │
-│  │ (source spans)  │  │ → events + spans │  │ machine + follow actions    │    │
+│  │ LSP server      │  │ YAML compiler    │  │ Clip compiler    / clock    │    │
+│  │ diagnostics,    │  │ + validator      │  │ (scribbletune)   / cycle    │    │
+│  │ completion, ... │  │ (source spans)   │  │ → events + spans / state    │    │
 │  └─────────────────┘  └──────────────────┘  └─────────────────────────────┘    │
-│  fsnotify watcher (debounced)                                                   │
-│  CLI  ·  Rust TUI (mandatory live UI, direct Rust calls)                         │
+│  fsnotify watcher (debounced) · session state machine · follow actions          │
+│  local TUI control endpoint (per-project Unix socket)                           │
 └───────────────┬──────────────────────────────────────────────┬──────────────────┘
                 │ direct Rust calls                            │ clock_info, param_list,
                 │ configure / load_state / schedule / set_mixer│ late_event, xrun, errors
                 ▼                                              ▼
 ┌─────────────────────────────────────────────────────────────────────────────────┐
-│ host library (same Rust process, in-process library)                            │
+│ host library (same process)                                                     │
 │  General CLAP host: N × plugin instances, opaque patch state bytes via CLAP     │
 │  Box<dyn PluginProcessor> per track, exact-timestamp event dispatch             │
 │  Port wiring from declared PluginAudioPorts / IS_MAIN                           │
 │  JACK/PipeWire process callback → process_block() → mix → limiter → output      │
 │  Sample counter = timing truth                                                  │
 └─────────────────────────────────────────────────────────────────────────────────┘
+                    ▲
+                    │ private local Unix socket (state + controls)
+                    │
+        Rust TUI control panel (spawned by the app, separate terminal frontend)
 
-Neovim ── LSP over stdio ── `codebeat lsp` (compiler diagnostics/language features only)
+codebeat play project.cbeat ── standalone headless engine (known-good playback)
 ```
 
 ### Pure Rust throughout
 
-The entire stack is Rust. The audio host library, CLI, and TUI live in the same process, so no socket bridges two languages inside the engine. The CLI and TUI call control methods (`configure`, `schedule`, `set_mixer`, `clock_info`) directly; **only the JACK/PipeWire callback calls `Host::process_block()`**, and it runs on the real-time thread. The LSP server is a separate editor-facing process over stdio that shares the YAML compiler and never connects to the audio engine.
+The entire stack is Rust. The application host, audio host library, compiler, clock, and session state machine live in one `codebeat` process; the TUI is a Rust frontend process attached over a private local control socket. Neovim only speaks standard LSP over stdio to the same process and never receives playback state or sends playback controls. `codebeat play project.cbeat` runs the engine without the LSP/TUI frontend. The app host calls control methods (`configure`, `schedule`, `set_mixer`, `clock_info`) directly; **only the JACK/PipeWire callback calls `Host::process_block()`**, and it runs on the real-time thread.
 
 ### Host coverage model
 
@@ -167,10 +190,11 @@ Crate layout: `clap-host` is the audio-host library; `codebeat` is the binary an
 | Musical clock | Owns cycle position (`cps`), maps cycles ↔ absolute frames, emits cycle boundaries |
 | Scene/arrangement state machine | Holds active scene, queued launches, follow actions, arrangement playhead |
 | Event scheduler | Sends frame-stamped events to the host via direct Rust calls |
-| fsnotify watcher | Watches the YAML parent directory, debounces saves, recompiles on change |
-| CLI | Command-line interface calling host methods directly (same process): `play`, `tui`, `validate`, `lsp`, `probe`, `params`, `save_state` |
-| Rust TUI | Mandatory live UI consuming host state and sending controls via direct Rust calls (same process) |
-| LSP server | `codebeat lsp --stdio`: JSON-RPC Language Server Protocol over stdio providing compiler diagnostics and editor language features; shares the YAML compiler and spans, never controls playback |
+| fsnotify watcher | Watches the project file's parent directory, debounces saves, recompiles on change (paired with LSP `didSave`) |
+| CLI | Command-line interface: `codebeat` (normal live app, launched by Neovim); standalone `play`, `validate`, `probe`, `params`, `save_state` |
+| Local control endpoint | Private per-project Unix socket hosted inside the app process; serves state snapshots/updates and controls to the TUI frontend only |
+| Rust TUI control panel | Mandatory live UI frontend (`ratatui` + `crossterm`) attached over the local control socket; spawned automatically by the `codebeat` app |
+| Application host / LSP server | `codebeat` (launched by Neovim for `.cbeat` files): JSON-RPC LSP over stdio plus compiler, watcher, audio engine, and TUI launch; language features for the editor, never a playback-control protocol |
 
 ### 4.2 Rust audio host (`host`)
 
@@ -399,9 +423,9 @@ arrangement:
 
 ## 7. Control API (v1)
 
-### In-process (same process)
+### In-process engine API (application host)
 
-The CLI and TUI are Rust crates that call `Host` methods directly; there is no socket, no NDJSON, and no serialization boundary for playback control.
+Inside the application host (`codebeat`, or standalone `codebeat play`), control code calls `Host` methods directly.
 
 | Method | Meaning |
 |---|---|
@@ -415,11 +439,17 @@ The CLI and TUI are Rust crates that call `Host` methods directly; there is no s
 
 The host reports back via direct returns and callbacks: `started`, `param_list`, `late_event`, `xrun`, `error`, `clock_info`. The audio callback is the only caller of `process_block`; control methods are called from the control thread and take effect as described in §6.
 
+### Private local TUI control channel
+
+LSP owns the app's stdin/stdout, so the TUI control panel is a separate Rust frontend process. The app host binds a private per-project Unix-domain socket (e.g. under `$XDG_RUNTIME_DIR/codebeat/`) and spawns its own TUI frontend, which connects to it automatically; this is managed entirely by the application, not a separate user command. The socket carries state snapshots/updates (transport, cycle position, active/queued clips, now-playing, mixer/parameter values, errors) and the TUI control actions (scene/clip/track launch, play/stop, panic, mixer changes). It is an internal, versioned, localhost-only channel for this app's TUI and is not exposed as a public control API or to the editor.
+
+**Performance and real-time isolation:** socket I/O, framing/encoding, and snapshot generation run on the control/main thread (or a dedicated control task), never on the audio thread. Snapshots are coalesced/throttled to the UI refresh rate (typically 30–60 Hz, a few KB each); if the TUI falls behind, stale snapshots are dropped so backpressure never blocks the engine. Control actions are queued to the control thread and applied asynchronously — quantized to the next cycle boundary except panic/all-notes-off. The socket lives in a `0700` runtime directory with `0600` permissions; the engine keeps playing if the TUI disconnects, and the TUI can reconnect.
+
 ### External interfaces
 
-- **Neovim / editors:** the LSP server `codebeat lsp --stdio` (§8.1) provides language intelligence only. It shares the YAML compiler, not host state, and never controls playback.
-- **Headless control:** `codebeat play project.yaml` runs the engine without UI; other CLI commands operate on files or perform offline work.
-- **No v1 playback socket:** the Unix socket / NDJSON state stream is not part of v1. The TUI is the live control surface and runs in the same process as the engine.
+- **Neovim / editors:** `codebeat` (§8.1) is the normal application entry point, launched by Neovim when a project file opens. LSP provides language intelligence over stdio (diagnostics, completion, hover, symbols, go-to-definition); it never controls playback and carries no playback state stream.
+- **Standalone playback:** `codebeat play project.cbeat` runs a known-good project headless without LSP or TUI; other CLI commands operate on files or perform offline work.
+- **No external playback API:** no public socket/network control surface in v1; the only IPC is the private Unix socket between the app host and its TUI frontend.
 
 Patch files are decoded into opaque bytes before `load_state`; the host only calls CLAP `state.load`.
 
@@ -427,22 +457,32 @@ Patch files are decoded into opaque bytes before `load_state`; the host only cal
 
 ## 8. UI
 
-### 8.1 Editor integration: LSP server
+### 8.1 Application entry: LSP server and host
 
-Neovim (and any LSP-capable editor) integrates through `codebeat lsp --stdio`, a Rust JSON-RPC Language Server Protocol server over stdio. `lsp` is an always-built subcommand, not a global `--lsp` flag: it is a separate long-lived process mode with its own lifecycle, mutually exclusive with playing or running the TUI. `--stdio` is the only transport in v1 (plain `codebeat lsp` may default to stdio). It reuses the YAML compiler and validator (see §4.1) so editor diagnostics and `codebeat validate` agree; plugin-catalog checks run debounced/cached (see §5, Parameter bindings).
+The normal entry point is Neovim. Project files use default extension `.cbeat` (YAML content) with filetype `codebeat`, so generic YAML language servers do not attach; YAML highlighting can still be enabled for the buffer. Neovim's built-in LSP client launches `codebeat` itself — no `lsp` subcommand and no `--stdio`/`--lsp` flag are needed. That process is the **live-coding application**: when launched by the editor it speaks JSON-RPC LSP over stdio while simultaneously owning the YAML compiler/validator, clip compiler, clock/session state, fsnotify watcher, audio engine, and local TUI control endpoint. Stdio is the only LSP transport in v1.
 
-- **Lifecycle:** compile the current buffer text in memory on `didOpen`, `didChange`, and `didSave`; publish diagnostics with line/column positions converted from byte spans to LSP UTF-16 positions. Unsaved edits are validated independently and never reach the audio engine.
-- **Diagnostics:** YAML syntax and schema errors, duplicate track/clip/scene names, unknown track/clip/scene references, missing required fields, invalid clip properties (pattern characters, nested brackets, `subdiv`, note names, `sizzle`, `randomNotes`, `accent`), and parameter/plugin validation errors (unknown or ambiguous parameter aliases, out-of-range values, read-only parameters) available from the shared compiler.
-- **Completion:** schema keys and enum values, track/clip/scene names where references are expected, note names, and clip property values.
-- **Hover, document symbols, go-to-definition:** hover help for project schema keys and clip fields; document symbols for tracks, clips, and scenes; go-to-definition for clip, track, and scene references.
-- **Editor coupling:** no custom Neovim Lua plugin is required beyond configuring the built-in LSP client (for example, `vim.lsp.config('codebeat', { cmd = { 'codebeat', 'lsp', '--stdio' }, filetypes = { 'yaml' }, root_markers = { '*.yaml' } })` and `vim.lsp.enable('codebeat')`).
-- **Not included:** no in-buffer active-scene/clip highlighting, no revision-guarded decorations, no Now Playing or Session grid panels, no editor keymaps or buttons, and no playback state stream. The LSP never controls playback.
+- **Startup:** on `initialize`/`didOpen`, the server resolves the project file path from the document URI. It reads the saved file from disk (the source of truth) and, when valid, starts the engine, watches the project file, and opens the Rust TUI control panel in a terminal. If the file is new, unsaved, or invalid, the app stays alive, publishes diagnostics, and starts/updates the audio session on the first valid save. stdout is reserved for LSP JSON-RPC; logs go to stderr/file.
+- **Unsaved edits:** on `didChange`, compile the current buffer text in memory and publish diagnostics with byte spans converted to LSP UTF-16 positions. Unsaved edits provide diagnostics/completion only and never affect playback.
+- **Save-to-apply:** on `didSave` (paired with the debounced fsnotify watcher), compile and validate the file on disk. Valid changes apply at the next cycle boundary while the session keeps playing; invalid saves leave the old session playing and show errors in both LSP diagnostics and the TUI.
+- **Diagnostics:** YAML syntax and schema errors, duplicate track/clip/scene names, unknown track/clip/scene references, missing required fields, invalid clip properties (pattern characters, nested brackets, `subdiv`, note names, `sizzle`, `randomNotes`, `accent`), and parameter/plugin validation errors (unknown or ambiguous parameter aliases, out-of-range values, read-only parameters). Plugin-catalog checks are debounced/cached (see §5, Parameter bindings).
+- **Language features:** completion (schema keys/enums, references, note names, clip property values, parameter aliases), hover help, document symbols for tracks/clips/scenes, and go-to-definition for track/clip/scene and parameter references. `codebeat validate` shares the same diagnostics/spans.
+- **TUI launch:** because LSP owns the app's stdio, the TUI runs as a separate Rust frontend process attached over the private local control socket (§7). The app opens it in a terminal/pane using a configured launcher (for example a tmux split when inside tmux, or a new terminal emulator); all of this is managed by the application. Closing Neovim/LSP stops the engine and cleans up the TUI/socket.
+- **Editor coupling:** no custom Neovim Lua UI plugin is required beyond filetype + native LSP config, for example:
+  ```lua
+  vim.filetype.add({ extension = { cbeat = 'codebeat' } })
+  vim.lsp.config('codebeat', {
+    cmd = { 'codebeat' },
+    filetypes = { 'codebeat' },
+  })
+  vim.lsp.enable('codebeat')
+  ```
+- **Not included:** no in-buffer active-scene/clip highlighting, revision-guarded decorations, Now Playing/Session grid panels inside Neovim, editor keymaps/buttons, or playback state stream. The LSP protocol never controls playback; the external Rust TUI control panel does.
 
-### 8.2 Rust TUI (mandatory, primary live UI)
+### 8.2 Rust TUI control panel (mandatory, primary live UI)
 
-`codebeat tui project.yaml` runs the engine and terminal UI in the same process, using direct Rust calls and host state. `codebeat play project.yaml` is the headless counterpart. The TUI is mandatory in v1, not a fallback.
+In the normal workflow the application opens the TUI control panel automatically when the project file opens. The TUI is a Rust frontend process spawned by the app and attached to it over the private local control socket; there is no separate user command to launch it. It is mandatory in v1, not a fallback.
 
-- Built with a pure-Rust terminal stack (planned `ratatui` + `crossterm`); works in a terminal split next to Neovim, inside `:terminal`, or over SSH.
+- Built with a pure-Rust terminal stack (planned `ratatui` + `crossterm`); works in a terminal split, tmux pane, inside Neovim `:terminal`, or over SSH. The app host launches it in a terminal surface; it never writes to the LSP stdio channel.
 - **Session view:** Session grid of tracks/clips/scenes with active and queued highlights; now-playing display; transport status (cycle/beat position, cps/BPM, play/stop, errors). Arrangement timeline remains post-v1.
 - **Controls:** scene launch, single-clip playback, whole-track playback, transport play/stop, panic/all-notes-off, per-track gain/pan/mute, master gain/mute. Controls are activated by keys or by mouse-clickable regions; scene entries can use the optional `key:` field. `Esc` has no audio action in the TUI (usable for closing local overlays/help).
 
@@ -469,8 +509,9 @@ Neovim (and any LSP-capable editor) integrates through `codebeat lsp --stdio`, a
 - **No alias resolution in the host.** Human-readable parameter names are the Rust control plane's concern.
 - **No OSC control surface at runtime.**
 - **No JavaScript runtime.** Clips use Scribbletune's approach and documented semantics, reimplemented in pure Rust; there is no Node.js/npm dependency at runtime or build time.
-- **No editor-side playback UI.** Neovim gets LSP language features only: no in-buffer active-scene/clip highlighting, revision-guarded decorations, Now Playing/Session panels, editor keymaps/buttons, or playback state stream. The Rust TUI is the live control surface.
-- **No Unix socket/NDJSON playback control in v1.** Headless use is via CLI/direct calls; the TUI runs in-process.
+- **No editor-side playback UI.** Neovim gets LSP language features only: no in-buffer active-scene/clip highlighting, revision-guarded decorations, Now Playing/Session panels, editor keymaps/buttons, or playback state stream. The Rust TUI control panel opened by the application is the live control surface.
+- **No public/external playback protocol.** The only IPC is the private local Unix socket between the `codebeat` application process and its own TUI frontend. There is no editor/LSP playback command, no NDJSON state stream to Neovim, and no network control surface in v1.
+- **No separate editor-specific filetype conflict.** The default project extension is `.cbeat` with filetype `codebeat`; YAML highlighting may be reused, but the generic YAML LSP/filetype must not be required.
 - **No offline render inside the host library.** Offline rendering is a separate tool (the probe and the test harness) built on `PluginProcessor`.
 - **No plugin-format conversion in the host.** Patch files are decoded before `load_state`.
 - **No implicit directory scanning.** Plugins are loaded by explicit bundle path per track. A `codebeat scan` command may list installed bundles and their extensions; the daemon never scans on startup.
@@ -505,7 +546,7 @@ Neovim (and any LSP-capable editor) integrates through `codebeat lsp --stdio`, a
 - Typed project model (session, mixer, tracks, clips, scenes) parsed with source spans
 - Structural/semantic validation: required fields, duplicate names, unknown track/clip/scene references
 - Shared diagnostic type with byte spans and a UTF-16 conversion helper for LSP
-- `codebeat validate project.yaml` exits nonzero on errors and prints spans; syntax/structure only (plugin-catalog checks land in M6)
+- `codebeat validate project.cbeat` exits nonzero on errors and prints spans; syntax/structure only (plugin-catalog checks land in M6)
 - Fixture tests for valid/invalid projects
 
 ### M6 — Parameter bindings and catalog
@@ -526,10 +567,10 @@ Neovim (and any LSP-capable editor) integrates through `codebeat lsp --stdio`, a
 - Merge clip note events and parameter events per block; offline tests with synthetic frame clocks
 - No hot reload yet
 
-### M9 — Multi-track project playback
+### M9 — Standalone project playback
 - Instantiate project tracks (bundle, `plugin_id`, patch, params, mixer) and master limiter
-- JACK startup; `codebeat play project.yaml` headless plays the `start` scene with its clips, initial parameters and mixer; clean shutdown
-- Session grid only; no live scene switching yet
+- JACK startup; `codebeat play project.cbeat` plays a known-good project headless (`start` scene clips, initial parameters and mixer) and shuts down cleanly
+- No LSP, TUI, or watcher/hot reload yet; normal workflow integration comes later
 - Done when a YAML project plays through installed synths on PipeWire-JACK
 
 ### M10 — Session state and live launch controls
@@ -538,39 +579,48 @@ Neovim (and any LSP-capable editor) integrates through `codebeat lsp --stdio`, a
 - Mixer changes via direct calls; tests offline/no-connect; no TUI yet
 
 ### M11 — Hot reload and atomic graph swap
-- fsnotify parent-directory watcher and debounce; compile current file, keep old session playing if invalid
+- fsnotify watcher and debounce around the saved project file; compile the saved file on change, keep old session playing if invalid
+- Save-to-apply pipeline lives in the engine host and is shared by standalone `play` and the future LSP app host; invalid saves surface error spans
 - Apply at next cycle boundary with the lookahead horizon; prepare-then-publish track/plugin swap; reclaim old graph off-thread
 - Parameter-only edits schedule `ParamValue` events without rebuilding the plugin; enforce the real-time contract (no allocation, locks, I/O, logging, or panics on the audio thread)
+- Done when editing and saving a project during playback changes the running session at the next cycle boundary
 
 ### M12 — Effects and note routing
 - Audio-input routing / per-track plugin chains (inserts) so audio effects (`Surge XT Effects`, `CardinalFX`) can process track audio
 - Route note output from note-effect plugins (`Stochas`) to target tracks; YAML schema for chains/routing and validation
 - Done when an installed effect and Stochas can be used in a project
 
-### M13 — Mandatory Rust TUI: session view
-- `codebeat tui project.yaml`: engine and TUI in one process, using `ratatui` + `crossterm`
-- Read-only Session grid (active/queued highlights), now-playing and transport status, errors/status line
-- Clean terminal setup/teardown; usable in a terminal split, `:terminal`, or over SSH
+### M13 — Local TUI control endpoint and frontend transport
+- Per-project Unix-domain control socket in the app host under `$XDG_RUNTIME_DIR/codebeat/`
+- Versioned internal protocol for state snapshots/updates (transport, cycle, active/queued clips, now-playing, mixer/params, errors) and controls
+- App-spawned TUI frontend and launcher that opens it in a terminal/pane (tmux/`$TERMINAL`/configured launcher); clean detach and shutdown
+- No audio-thread access from TUI; tests for connect/snapshot/control/shutdown
 
-### M14 — Mandatory Rust TUI: controls
+### M14 — Mandatory Rust TUI: session view
+- `ratatui` + `crossterm` frontend attached via the local control socket
+- Read-only Session grid (active/queued highlights), now-playing and transport status, errors/status line
+- Clean terminal setup/teardown; usable in a terminal split, tmux, Neovim `:terminal`, or over SSH
+
+### M15 — Mandatory Rust TUI: controls
 - Keyboard and mouse-clickable controls for scene/clip/track launch, play/stop, panic, track gain/pan/mute, master gain/mute
 - Scene `key:` bindings; local help/overlays; `Esc` has no audio action in the TUI
-- Same-process direct Rust control calls; no socket
+- Controls travel over the private local control socket; the TUI never accesses the engine in-process
 
-### M15 — LSP diagnostics and lifecycle
-- `codebeat lsp --stdio`: JSON-RPC framing, initialize/shutdown, didOpen/didChange/didSave, UTF-16 span conversion
+### M16 — LSP application host and diagnostics
+- `.cbeat`/filetype `codebeat` Neovim native-LSP configuration; Neovim launches plain `codebeat`; app serves JSON-RPC over stdio (initialize/shutdown, didOpen/didChange/didSave, UTF-16 span conversion) while hosting the rest of the application
 - Publish diagnostics from the shared pure validator immediately; debounced/cached plugin-catalog parameter diagnostics
-- Native Neovim LSP configuration documented; no Lua UI plugin or playback control
+- Host integration: on opening a valid saved project, start engine + watcher + session and launch the app-managed TUI control panel; unsaved/invalid files keep the app alive with diagnostics; shutdown cleans up engine, TUI, and socket
+- Save-to-apply path integrated end to end in the normal Neovim workflow; LSP protocol never controls playback
 
-### M16 — LSP language features
+### M17 — LSP language features
 - Completion (schema keys/enums, track/clip/scene names, note names, clip property values, parameter aliases)
 - Hover docs, document symbols (tracks/clips/scenes), go-to-definition for track/clip/scene and parameter references
 - Protocol tests using JSON-RPC fixtures
 
-### M17 — Polish
+### M18 — Polish
 - `codebeat scan` (optional bundle discovery)
 - Host supervision/restart with state restore
-- Documentation and example project YAML; optional browser monitor remains out of scope
+- Documentation and example `.cbeat` project file; optional browser monitor remains out of scope
 
 ---
 
@@ -601,10 +651,12 @@ None remain open.
 - **Patches:** opaque CLAP state bytes; no `.fxp`/`.sub3` decoding.
 - **Parameter YAML:** per-track `aliases` and `params`. References resolve by numeric CLAP ID, exact `module/name` path, or unique bare name against the plugin's live `param_list`; values are plain CLAP values in `[min, max]` (not normalized). `patch` state loads first and `params` override it. Parameter changes are frame-stamped `ParamValue` events; value-only edits do not rebuild the plugin. The host never resolves aliases.
 - **Installed plugin coverage:** all nine installed plugins load, process, expose parameters, and save state. `Stochas` (note-effect), `Surge XT Effects`, and `CardinalFX` (audio effects) need audio/note routing before they are useful in a project; that is M12. `Odin2` and custom-wrapper `TyrellN6` are smoke-tested but outside the JUCE/DPF wrapper guarantee.
-- **LSP CLI:** `codebeat lsp --stdio` is an always-built subcommand, not a global `--lsp` flag; stdio is the only transport in v1. It is a separate process from playback and never controls the engine.
-- **Editor integration:** Neovim and other editors use the LSP server `codebeat lsp --stdio` for language intelligence only (diagnostics, completion, hover, document symbols, go-to-definition). No Neovim Lua UI plugin, revision-guarded in-buffer highlights, Now Playing/Session grid panels, editor keymaps/buttons, or playback state stream.
-- **UI order:** the Rust TUI is mandatory and is the primary live UI (M13–M14); the LSP server follows (M15–M16). The TUI keeps its own playback key controls and clickable regions.
-- **Playback control transport:** no Unix socket/NDJSON protocol in v1. The CLI and TUI call the in-process Rust API directly; `codebeat play project.yaml` is headless.
+- **Project file extension:** default `.cbeat` with filetype `codebeat` (YAML content) so generic YAML LSP/filetype does not interfere with normal YAML editing; YAML syntax highlighting can be enabled separately, and the extension is configurable.
+- **Normal workflow:** Neovim opens the project file and starts **`codebeat`** itself. That process is the live-coding application — LSP server plus compiler, fsnotify watcher, audio engine, and local TUI control endpoint. It opens the Rust TUI control panel in a terminal and applies valid saves at the next cycle boundary. The LSP protocol provides diagnostics/language features over stdio only; it never controls playback and carries no playback state stream.
+- **CLI entry:** `codebeat` is the entire application; there is no `lsp` subcommand and no `--stdio`/`--lsp` flag in normal use. Neovim's native LSP client starts `cmd = { 'codebeat' }` and the app detects/handles the stdio LSP connection while running engine, watcher, and TUI. `codebeat play project.cbeat` remains an optional standalone playback mode for known-good files, not the normal workflow.
+- **Editor integration:** language features are diagnostics, completion, hover, document symbols, and go-to-definition. No Neovim Lua UI plugin, revision-guarded in-buffer highlights, Now Playing/Session grid panels, editor keymaps/buttons, or playback state stream.
+- **UI order:** the Rust TUI is mandatory and remains the primary live control surface: local control endpoint/transport (M13), session view (M14), controls (M15); LSP application host/diagnostics is M16 and language features M17. The TUI keeps its own playback key controls and clickable regions.
+- **Playback control transport:** the only IPC is a private per-project Unix-domain socket between the app host and its TUI frontend (internal, localhost-only). No public/external playback socket or NDJSON protocol in v1; standalone `codebeat play project.cbeat` is headless for known-good projects and is not the normal workflow.
 - **Note port dialect:** negotiated per port from `clap_note_port_info.supported_dialects` — use `preferred_dialect` if supported, otherwise CLAP dialect if offered, otherwise MIDI. MIDI here is only a CLAP note-event encoding (no external MIDI in v1); SysEx, MIDI 2 and MPE are unused.
 - **Timing policy:** exact-frame events plus the measured `HostProfile`, compensated per track with `never_early` (`ceil`); `nearest` is the opt-out.
 - **Plugin GUIs:** `clap.gui` is returned as `NULL` and logged until wanted; the main-loop set exists so GUI hosting can be added without redesigning.
