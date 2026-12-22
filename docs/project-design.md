@@ -2,18 +2,18 @@
 
 **Status:** Draft  
 **Platform:** Arch Linux, JACK via PipeWire-jack  
-**Language:** Pure Rust (host library, application, pattern compiler, YAML compiler, CLI, TUI)  
-**Scope:** A YAML-driven live music engine with an Ableton Live–style organization (Tracks, Clips, Scenes in a Session grid, plus an Arrangement timeline). Patterns drive any CLAP synthesizer through a general-purpose Rust audio host.
+**Language:** Pure Rust (host library, application, clip/pattern compiler, YAML compiler, CLI, LSP server, TUI)  
+**Scope:** A YAML-driven live music engine with an Ableton Live–style organization (Tracks, Clips, Scenes in a Session grid, plus an Arrangement timeline). Scribbletune-style clips drive any CLAP synthesizer through a general-purpose Rust audio host.
 
 ---
 
 ## 1. What it is
 
-A headless, YAML-driven music engine. The user edits a single project YAML file (e.g. `arrangement.yaml`) in Neovim. A Rust daemon watches the file, compiles and validates it, and applies changes at the next musical boundary without interrupting playback. The daemon drives one or more CLAP plugin instances through the same Rust process, mixing and outputting audio via JACK/PipeWire-jack.
+A headless-capable, YAML-driven music engine. The user edits a single project YAML file (e.g. `arrangement.yaml`) in Neovim. A Rust daemon watches the file, compiles and validates it, and applies changes at the next musical boundary without interrupting playback. The daemon drives one or more CLAP plugin instances through the same Rust process, mixing and outputting audio via JACK/PipeWire-jack.
 
-The UI is read-only: a Neovim plugin (Lua) consumes a JSON state stream over the socket; the Rust TUI consumes host state directly in-process. Both show the Session grid, Arrangement timeline, and cycle/beat position. Playback also runs fully headless.
+The mandatory live UI is a Rust TUI that consumes host state directly in-process and controls playback. Neovim integration is an LSP server: it provides language intelligence (diagnostics, completion, hover, symbols, go-to-definition) for the project YAML, and does not host playback panels, highlights, keymaps, or buttons. Playback also runs fully headless.
 
-Everything is Rust: the audio host, the YAML compiler, the pattern engine, the clock, the state machine, the CLI, and the TUI. No external control plane and no daemon written in another language. CLAP and JACK are C APIs, reached through `clack` and a JACK binding; the point is that no part of the project is written in a second language, not that the process never crosses an FFI boundary.
+Everything is Rust: the audio host, the YAML compiler, the clip/pattern engine, the clock, the state machine, the CLI, the LSP server, and the TUI. No external control plane and no daemon written in another language. CLAP and JACK are C APIs, reached through `clack` and a JACK binding; the point is that no part of the project is written in a second language, not that the process never crosses an FFI boundary.
 
 ---
 
@@ -22,33 +22,35 @@ Everything is Rust: the audio host, the YAML compiler, the pattern engine, the c
 ```
 edit the project YAML file in Neovim
          │
-         ▼
+         ├─ LSP (stdio) → diagnostics, completion, hover on the current buffer
+         │
+         ▼ save
 fsnotify detects save → debounce → compile + validate
          │
          ├─ valid  → apply at next cycle boundary (session keeps playing)
-         └─ invalid → old session keeps playing; error with line/column shown
+         └─ invalid → old session keeps playing; TUI shows the error location
          │
          ▼
-Rust pattern engine compiles patterns → frame-stamped events → Rust host
+Rust clip compiler expands patterns → frame-stamped events → Rust host
          │
          ▼
 Rust host renders CLAP plugins → JACK/PipeWire output
          │
          ▼
-JSON state stream → Neovim plugin; Rust TUI reads host state directly (read-only monitors)
+Rust TUI (same process) reads host state and sends playback controls directly
 ```
 
 ### Daily use
 
-1. Open the project YAML file in Neovim.
-2. Edit clip patterns, scenes, track plugins, gain/pan.
-3. Save. The daemon recompiles and applies at the next cycle boundary.
-4. Watch the Neovim buffer highlights (active clip) or the TUI session grid to see what is playing.
-5. Press a scene key to launch scenes, `c` to play a single clip, `t` to play a whole track, `Space` to play/stop, `Shift-Esc` for all notes off (panic). `Esc` alone is reserved for Neovim normal mode.
+1. Open the project YAML file in Neovim. The LSP reports diagnostics and completions as you edit; unsaved edits do not affect playback.
+2. Edit clip notes/patterns (Scribbletune-style), scenes, track plugins, gain/pan.
+3. Save. The engine recompiles and applies changes at the next cycle boundary; invalid saves leave the old session playing.
+4. Watch the Rust TUI's Session grid and now-playing display to see what is active.
+5. Use the TUI's keys or clickable regions to launch scenes, play a clip or track, play/stop, adjust mix, and panic (all notes off).
 
 ### Headless use
 
-Run without any UI. It reads the project YAML file, starts the transport, and outputs audio. Control via direct function calls if run as a library, or via the CLI. External clients (e.g. Neovim) connect over a Unix socket using NDJSON.
+Run `codebeat play project.yaml` without any UI. It reads the project YAML file, starts the transport, and outputs audio. Control via direct function calls if run as a library, or via the CLI. There is no Unix socket or JSON state stream in v1; the interactive UI is the in-process TUI.
 
 ---
 
@@ -56,18 +58,17 @@ Run without any UI. It reads the project YAML file, starts the transport, and ou
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────┐
-│ host (single Rust binary, headless daemon)                                      │
+│ codebeat process (CLI / TUI / headless engine)                                  │
 │  ┌─────────────────┐  ┌──────────────────┐  ┌─────────────────────────────┐    │
-│  │ YAML compiler   │  │ Pattern engine   │  │ Musical clock / cycle state │    │
+│  │ YAML compiler   │  │ Clip compiler    │  │ Musical clock / cycle state │    │
 │  │ + validator     │  │ (scribbletune)   │  │ + scene / arrangement state │    │
 │  │ (source spans)  │  │ → events + spans │  │ machine + follow actions    │    │
 │  └─────────────────┘  └──────────────────┘  └─────────────────────────────┘    │
 │  fsnotify watcher (debounced)                                                   │
-│  CLI client  ·  Rust TUI client (direct Rust calls)                             │
-│  Unix socket server (NDJSON) — external clients only (Neovim plugin)            │
+│  CLI  ·  Rust TUI (mandatory live UI, direct Rust calls)                         │
 └───────────────┬──────────────────────────────────────────────┬──────────────────┘
                 │ direct Rust calls                            │ clock_info, param_list,
-                │ configure / load_state / schedule / set_mixer│ late_event, xrun, state stream
+                │ configure / load_state / schedule / set_mixer│ late_event, xrun, errors
                 ▼                                              ▼
 ┌─────────────────────────────────────────────────────────────────────────────────┐
 │ host library (same Rust process, in-process library)                            │
@@ -78,12 +79,12 @@ Run without any UI. It reads the project YAML file, starts the transport, and ou
 │  Sample counter = timing truth                                                  │
 └─────────────────────────────────────────────────────────────────────────────────┘
 
-Neovim plugin (Lua) ─── reads the JSON state stream over Unix socket (NDJSON)
+Neovim ── LSP over stdio ── `codebeat lsp` (compiler diagnostics/language features only)
 ```
 
 ### Pure Rust throughout
 
-The entire stack is Rust. The audio host library, CLI, and TUI live in the same process, so no socket bridges two languages inside the daemon. The CLI and TUI call control methods (`configure`, `schedule`, `set_mixer`, `clock_info`) directly; **only the JACK/PipeWire callback calls `Host::process_block()`**, and it runs on the real-time thread. A Unix socket (NDJSON) is used only for external clients such as the Neovim plugin.
+The entire stack is Rust. The audio host library, CLI, and TUI live in the same process, so no socket bridges two languages inside the engine. The CLI and TUI call control methods (`configure`, `schedule`, `set_mixer`, `clock_info`) directly; **only the JACK/PipeWire callback calls `Host::process_block()`**, and it runs on the real-time thread. The LSP server is a separate editor-facing process over stdio that shares the YAML compiler and never connects to the audio engine.
 
 ### Host coverage model
 
@@ -145,14 +146,14 @@ Crate layout: `clap-host` is the audio-host library; `codebeat` is the binary an
 | Responsibility | Details |
 |---|---|
 | YAML compiler/validator | Parses the project YAML file, validates aliases against the CLAP parameter catalog, produces source-spanned diagnostics |
-| Pattern engine | Compiles scribbletune-style pattern strings into absolute frame-stamped `ScheduledEvent`s |
+| Clip compiler | Pure-Rust implementation of Scribbletune's clip approach: expands notes/pattern/subdiv/shuffle/sizzle/accent into frame-stamped `ScheduledEvent`s; reports source spans |
 | Musical clock | Owns cycle position (`cps`), maps cycles ↔ absolute frames, emits cycle boundaries |
 | Scene/arrangement state machine | Holds active scene, queued launches, follow actions, arrangement playhead |
 | Event scheduler | Sends frame-stamped events to the host via direct Rust calls |
 | fsnotify watcher | Watches the YAML parent directory, debounces saves, recompiles on change |
-| CLI | Command-line interface calling host methods directly (same process) |
-| Rust TUI | TUI client consuming host state via direct Rust calls (same process) |
-| Unix socket server | NDJSON protocol for external clients (Neovim plugin): `configure`, `load_state`, `schedule`, `set_mixer`, `clock_info`, `hello` |
+| CLI | Command-line interface calling host methods directly (same process): `play`, `tui`, `validate`, `lsp`, `probe`, `params`, `save_state` |
+| Rust TUI | Mandatory live UI consuming host state and sending controls via direct Rust calls (same process) |
+| LSP server | `codebeat lsp --stdio`: JSON-RPC Language Server Protocol over stdio providing compiler diagnostics and editor language features; shares the YAML compiler and spans, never controls playback |
 
 ### 4.2 Rust audio host (`host`)
 
@@ -187,32 +188,44 @@ pub trait PluginProcessor: Send {
 }
 ```
 
-### 4.3 Pattern compiler (module in `codebeat`)
+### 4.3 Clip compiler (module in `codebeat`)
 
-A module inside the `codebeat` binary crate, not a separate crate. It compiles pattern strings into frame-stamped `ScheduledEvent`s and knows nothing about CLAP, plugins, or audio.
+A module inside the `codebeat` binary crate, not a separate crate. It implements Scribbletune's clip approach (see <https://scribbletune.com/documentation/core/clip>) in pure Rust: no JavaScript runtime or npm dependency. It compiles a clip into frame-stamped `ScheduledEvent`s and knows nothing about CLAP, plugins, or audio.
 
-**Syntax (scribbletune-inspired):**
-- `c4 d4 e4 f4` — whitespace-separated tokens; each top-level token takes an equal share of the cycle
-- `c4*2` — subdivide: the token is split into 2 equal sub-steps, the note/chord retriggered at each
-- `[c4 e4 g4]` — chord: one token, all notes trigger together at its start
-- `r` — rest: one token with no events
+**Clip properties:**
+- `notes` — a whitespace-separated note string or a YAML sequence. A sequence entry may itself be a sequence of notes for a chord; chord notes trigger together. Note names use scientific pitch: `c4` = MIDI 60, `a4` = 69; sharps (`c#4`) and flats (`db4`) are accepted.
+- `pattern` — Scribbletune pattern string:
+  - `x` triggers the next note (or chord) in `notes`; notes wrap when exhausted.
+  - `-` is a rest/no trigger.
+  - `_` sustains the preceding note, extending its duration by one step at the current subdivision level; consecutive underscores extend it further.
+  - `[ ... ]` is a bracketed subdivision group occupying one parent step and dividing it equally among its contents; groups may nest.
+  - `R` is a random position: with `randomNotes`, it randomly selects a note from `randomNotes`; otherwise it randomly triggers/skips the position (with `accentLow` velocity), per Scribbletune's documented semantics.
+- `subdiv` — base step duration, default `4n`. Valid values: `1m`, `2m`, `3m`, `4m`, `1n`, `2n`, `4n`, `8n`, `16n`. v1 assumes 4/4: `4n` = 1/4 cycle, `8n` = 1/8 cycle, `16n` = 1/16 cycle, `1n` = 1 cycle; a measure (`m`) is one cycle per bar, so `2m` spans two cycles.
+- `shuffle` — randomize the order of the notes deterministically.
+- `sizzle` — velocity shaping: `true`/`sin`, `cos`, `rampUp`, or `rampDown`; `sizzleReps` repeats the shape every N triggers.
+- `accent` — pattern string of `x`/`-` positions selecting accented vs low velocity; `amp` (accented) and `accentLow` (unaccented) use Scribbletune's defaults/units and are normalized to CLAP velocity `0.0..=1.0`. When both `accent` and `sizzle` are set, velocities combine using Scribbletune's averaging rule.
+- `randomNotes` — alternative note pool for `R`.
+- `seed` — optional deterministic RNG seed.
 
-**Timing — the pattern fills one cycle:**
-- A clip's `pattern` is exactly one cycle long and repeats for `cycles` cycles (`cycles: 4` means the pattern loops four times).
-- `token_frames = cycle_frames / token_count`, where `cycle_frames = sample_rate / cps`.
-- Event frames are computed from the absolute cycle position (`k + i / token_count`), not by accumulating rounded step lengths, so rounding does not drift.
-- Note-off is at `note_on + legato × token_frames`.
-- Note names use scientific pitch: `c4` = MIDI 60, `a4` = 69; sharps (`c#4`) and flats (`db4`) are accepted.
+Engine-level clip fields (`track`, `cycles`) are separate from the Scribbletune musical properties:
+- `track` selects the destination track.
+- `cycles` repeats the compiled clip iteration N times (default `1`). One iteration's length is the pattern's total duration after subdivision; it is not forced to be exactly one cycle. Scene `follow.after` remains measured in engine cycles.
+
+**Timing and event generation:**
+- Event frames are computed from absolute cycle positions, not by accumulating rounded step lengths, so rounding does not drift.
+- Note-on occurs at the trigger's start; note-off occurs after the trigger's duration, extended by any `_` sustains. A single `x` lasts one base step unless sustained. There is no separate `legato` property: underscores control note length.
+- `R` and `shuffle` use a deterministic PRNG seeded from `seed` when present, otherwise derived from the clip name and absolute cycle iteration index. This makes hot reloads, tests, and restarts reproducible while still allowing deterministic variation between loops.
 - A `cps` change starts a new tempo epoch at the cycle boundary where it applies: `cycle(frame) = epoch_cycle + (frame − epoch_frame) × cps / sample_rate`. Cycle position stays continuous, with no jump.
+- Invalid pattern characters, unbalanced brackets, unknown subdivisions, bad note names, and invalid sizzle values are reported as source-spanned diagnostics by the YAML/clip compiler.
 
-**Worked example** — 48 kHz, `cps: 0.5625` (135 BPM at 4 beats/cycle), so one cycle is `48000 / 0.5625 ≈ 85333.33` frames:
+**Worked example** — 48 kHz, `cps: 0.5625` (135 BPM at 4 beats/cycle), so one cycle is `48000 / 0.5625 ≈ 85333.33` frames. `8n` is one eighth of a cycle ≈ 10666.67 frames:
 
-| Clip | Pattern | Cycle 1 events (frame: on/off) |
-|---|---|---|
-| `kick` | `c1*4`, legato 0.5 | 0/10667, 21333/32000, 42667/53334, 64000/74667 |
-| `acid` | `[c1 e1 g1] r`, legato 0.8 | chord on 0, off 34133; rest at 42667; repeats every 85333 frames |
+| Clip | Pattern | `notes` | Cycle 1 events (frame: on/off) |
+|---|---|---|---|
+| `kick` | `x-x-x-x-` | `C1` | 0/10667, 21333/32000, 42667/53334, 64000/74667 |
+| `acid` | `x_x_x_x_` | `C1 E1 G1 C2` | 0/21333, 21333/42667, 42667/64000, 64000/85333 |
 
-`kick` has one top-level token (`c1*4`) subdivided into four 21333-frame steps. `acid` has two top-level tokens, so the chord fills 42667 frames and the rest fills the other half of the cycle.
+`kick` has eight `8n` steps; triggers at steps 0, 2, 4, 6 each last one step. `acid` also has eight `8n` steps; each trigger is sustained by the following `_`, so each note lasts two steps (one quarter cycle) and the four notes cover one cycle.
 
 ---
 
@@ -253,6 +266,12 @@ tracks:
     aliases:
       cutoff: filter/1/cutoff
       drive: waveshaper/drive
+  lead:
+    plugin: /usr/lib/clap/example.clap
+    patch: patches/lead
+    gain: 0.7
+    pan: 0.0
+    mute: false
 ```
 
 ### Clips
@@ -261,35 +280,53 @@ tracks:
 clips:
   kick:
     track: drums
+    notes: C1
+    pattern: 'x-x-x-x-'
+    subdiv: 8n
+    accent: 'x--x'
+    amp: 100
+    accentLow: 50
     cycles: 1
-    legato: 0.5
-    pattern: 'c1*4'
   perc:
     track: drums
+    notes: [C1, C1, E1, G1]
+    pattern: 'x-x-x-x-'
+    subdiv: 16n
+    sizzle: rampUp
+    sizzleReps: 4
     cycles: 1
-    legato: 0.5
-    pattern: '[c1 c1 e1 g1]'
   acid:
     track: bass
+    notes: 'C1 E1 G1 C2'
+    pattern: 'x_x_x_x_'
+    subdiv: 8n
+    shuffle: true
+    seed: 7
     cycles: 4
-    legato: 0.8
-    pattern: '[c1 e1 g1] r'
+  random_lead:
+    track: lead
+    notes: 'C4 D4 E4 G4'
+    randomNotes: 'C5 E5 G5'
+    pattern: 'xxRx'
+    subdiv: 8n
 ```
+
+`notes` may also contain chord groups, e.g. `notes: [[C4, E4, G4], [D4, F4, A4]]`. Optional Scribbletune shaping properties use their documented defaults when omitted; `track`, `notes`, and `pattern` are required.
 
 ### Scenes
 
 ```yaml
 scenes:
   intro:
-    key: "intro"
+    key: i              # optional TUI launch key
     clips: { drums: [kick] }
     follow: { after: 8, next: build }
   build:
-    key: "build"
+    key: b
     clips: { drums: [kick, perc] }
     follow: { after: 8, next: drop }
   drop:
-    key: "drop"
+    key: d
     clips: { drums: [kick, perc], bass: [acid] }
     follow: { after: 16, next: self }
 ```
@@ -306,7 +343,7 @@ arrangement:
     - { clip: acid, start: 16, length: 32 }
 ```
 
-### ScheduledEvent (wire protocol)
+### ScheduledEvent (event model)
 
 ```json
 { "kind": "note_on",  "frame": 1024, "track": "drums", "key": 36, "velocity": 0.8 }
@@ -335,7 +372,7 @@ arrangement:
 
 ### In-process (same process)
 
-The CLI and TUI are Rust crates that call `Host` methods directly; there is no socket, no NDJSON, no serialization boundary.
+The CLI and TUI are Rust crates that call `Host` methods directly; there is no socket, no NDJSON, and no serialization boundary for playback control.
 
 | Method | Meaning |
 |---|---|
@@ -349,20 +386,11 @@ The CLI and TUI are Rust crates that call `Host` methods directly; there is no s
 
 The host reports back via direct returns and callbacks: `started`, `param_list`, `late_event`, `xrun`, `error`, `clock_info`. The audio callback is the only caller of `process_block`; control methods are called from the control thread and take effect as described in §6.
 
-### Out-of-process (Unix socket, NDJSON)
+### External interfaces
 
-External clients (e.g. the Neovim plugin) connect over a Unix domain socket using newline-delimited JSON. The same operations are available:
-
-| Op | Direction | Meaning |
-|---|---|---|
-| `hello` | client → host | Handshake, protocol version |
-| `configure` | client → host | Replace track set; each track: bundle path, plugin ID, state bytes, gain/pan/mute |
-| `load_state` | client → host | Opaque state bytes for a track (cycle-boundary patch change) |
-| `schedule` | client → host | Frame-stamped note/parameter events |
-| `set_mixer` | client → host | Gain/pan/mute without reconfiguring tracks |
-| `clock_info` | client → host | Request coherent frame + timestamp snapshot |
-| `shutdown` | client → host | Stop the host cleanly |
-| `started` / `param_list` / `late_event` / `xrun` / `error` / `clock_info` | host → client | Responses and notifications |
+- **Neovim / editors:** the LSP server `codebeat lsp --stdio` (§8.1) provides language intelligence only. It shares the YAML compiler, not host state, and never controls playback.
+- **Headless control:** `codebeat play project.yaml` runs the engine without UI; other CLI commands operate on files or perform offline work.
+- **No v1 playback socket:** the Unix socket / NDJSON state stream is not part of v1. The TUI is the live control surface and runs in the same process as the engine.
 
 Patch files are decoded into opaque bytes before `load_state`; the host only calls CLAP `state.load`.
 
@@ -370,32 +398,34 @@ Patch files are decoded into opaque bytes before `load_state`; the host only cal
 
 ## 8. UI
 
-### Neovim plugin (primary, Lua)
+### 8.1 Editor integration: LSP server
 
-- **In-buffer highlighting** in the project YAML file: active scene lines, active clip entries.
-- **Revision guard:** Highlights show only while the buffer is unmodified and its content hash matches the revision the daemon compiled. First keystroke clears them; they return after a save + successful compile.
-- **Panels** (read-only floating/scratch buffers): Now Playing, Session grid, Arrangement timeline (post-v1).
-- **Keymaps:** scene keys launch scenes, `c` play a single clip, `t` play a whole track, `Space` play/stop, `Shift-Esc` panic; commands to open/close panels. `Esc` alone is reserved for Neovim normal mode.
-- **Buttons:** panels include clickable button regions for each scene, clip, and track (launch scene, play clip, play track, play/stop, all notes off). Buttons mirror the keymaps and are activated by mouse click or keyboard focus in panels.
-- Lua, no framework dependency; consumes the JSON state stream over the Unix socket (NDJSON) from the daemon.
+Neovim (and any LSP-capable editor) integrates through `codebeat lsp --stdio`, a Rust JSON-RPC Language Server Protocol server over stdio. It reuses the YAML compiler and validator (see §4.1) so editor diagnostics and `codebeat validate` agree.
 
-**Playback controls (both UIs):**
+- **Lifecycle:** compile the current buffer text in memory on `didOpen`, `didChange`, and `didSave`; publish diagnostics with line/column positions converted from byte spans to LSP UTF-16 positions. Unsaved edits are validated independently and never reach the audio engine.
+- **Diagnostics:** YAML syntax and schema errors, duplicate track/clip/scene names, unknown track/clip/scene references, missing required fields, invalid clip properties (pattern characters, nested brackets, `subdiv`, note names, `sizzle`, `randomNotes`, `accent`), and alias/plugin validation errors available from the shared compiler.
+- **Completion:** schema keys and enum values, track/clip/scene names where references are expected, note names, and clip property values.
+- **Hover, document symbols, go-to-definition:** hover help for project schema keys and clip fields; document symbols for tracks, clips, and scenes; go-to-definition for clip, track, and scene references.
+- **Editor coupling:** no custom Neovim Lua plugin is required beyond configuring the built-in LSP client (for example, `vim.lsp.config('codebeat', { cmd = { 'codebeat', 'lsp', '--stdio' }, filetypes = { 'yaml' }, root_markers = { '*.yaml' } })` and `vim.lsp.enable('codebeat')`).
+- **Not included:** no in-buffer active-scene/clip highlighting, no revision-guarded decorations, no Now Playing or Session grid panels, no editor keymaps or buttons, and no playback state stream. The LSP never controls playback.
 
-| Control / Button | Action | Scope |
+### 8.2 Rust TUI (mandatory, primary live UI)
+
+`codebeat tui project.yaml` runs the engine and terminal UI in the same process, using direct Rust calls and host state. `codebeat play project.yaml` is the headless counterpart. The TUI is mandatory in v1, not a fallback.
+
+- Built with a pure-Rust terminal stack (planned `ratatui` + `crossterm`); works in a terminal split next to Neovim, inside `:terminal`, or over SSH.
+- **Session view:** Session grid of tracks/clips/scenes with active and queued highlights; now-playing display; transport status (cycle/beat position, cps/BPM, play/stop, errors). Arrangement timeline remains post-v1.
+- **Controls:** scene launch, single-clip playback, whole-track playback, transport play/stop, panic/all-notes-off, per-track gain/pan/mute, master gain/mute. Controls are activated by keys or by mouse-clickable regions; scene entries can use the optional `key:` field. `Esc` has no audio action in the TUI (usable for closing local overlays/help).
+
+| TUI control | Action | Scope |
 |---|---|---|
 | Scene key / scene button | Launch scene | Whole scene (all its clips across tracks) |
 | `c` / clip button | Play single clip | One clip on its track only |
 | `t` / track button | Play whole track | All clips assigned to that track |
 | `Space` / play button | Play/stop transport | Global start/stop |
 | `Shift-Esc` / panic button | All notes off | Silence all sounding notes |
-| `Esc` | Neovim normal mode | Reserved by Neovim, no audio action |
-| Track gain/pan/mute buttons | Adjust track mix | Individual track (defined in YAML, source of truth; replaceable by dynamic functions later) |
-| Master gain/mute buttons | Adjust master mix | Global (defined in session `mixer:`, source of truth; replaceable by dynamic functions later) |
-
-### Rust TUI (early, fallback)
-
-- Terminal UI consuming the host state directly: Session grid with per-clip / per-scene / per-track launch buttons, now-playing with highlights, status line. Buttons are activated by key or mouse click. `Esc` has no audio function in the TUI.
-- Runs in a terminal split next to Neovim or inside `:terminal`; works over SSH.
+| Track gain/pan/mute controls | Adjust track mix | Individual track (defined in YAML, source of truth; replaceable by dynamic functions later) |
+| Master gain/mute controls | Adjust master mix | Global (defined in session `mixer:`, source of truth; replaceable by dynamic functions later) |
 
 ### Optional later
 
@@ -409,6 +439,9 @@ Patch files are decoded into opaque bytes before `load_state`; the host only cal
 - **No obligation to implement every CLAP extension.** Unimplemented extensions return `NULL` from `get_extension` and are logged; an extension is added when a real plugin requests it. This is valid CLAP and keeps the host small.
 - **No alias resolution in the host.** Human-readable parameter names are the Rust control plane's concern.
 - **No OSC control surface at runtime.**
+- **No JavaScript runtime.** Clips use Scribbletune's approach and documented semantics, reimplemented in pure Rust; there is no Node.js/npm dependency at runtime or build time.
+- **No editor-side playback UI.** Neovim gets LSP language features only: no in-buffer active-scene/clip highlighting, revision-guarded decorations, Now Playing/Session panels, editor keymaps/buttons, or playback state stream. The Rust TUI is the live control surface.
+- **No Unix socket/NDJSON playback control in v1.** Headless use is via CLI/direct calls; the TUI runs in-process.
 - **No offline render inside the host library.** Offline rendering is a separate tool (the probe and the test harness) built on `PluginProcessor`.
 - **No plugin-format conversion in the host.** Patch files are decoded before `load_state`.
 - **No implicit directory scanning.** Plugins are loaded by explicit bundle path per track. A `codebeat scan` command may list installed bundles and their extensions; the daemon never scans on startup.
@@ -439,11 +472,12 @@ Patch files are decoded into opaque bytes before `load_state`; the host only cal
 - Core 7 + main-loop set; `NULL`-and-log for every unimplemented extension
 - Done when every installed JUCE and DPF plugin loads and plays, and its extension requests appear in the log
 
-### M5 — Control plane
-- YAML compiler/validator with source spans
-- Pattern module: the "fills one cycle" rules and worked example in §4.3
+### M5 — Control plane and Scribbletune clip compiler
+- YAML compiler/validator with source spans, including clip/property diagnostics
+- Clip compiler: Scribbletune-style notes/pattern/subdiv/shuffle/sizzle/accent/randomNotes/seed and worked example in §4.3
 - Musical clock: cycles ↔ frames, tempo epochs, cycle boundaries
 - `codebeat play project.yaml` with scenes, no hot reload yet
+- `codebeat validate project.yaml` using the same diagnostics as the LSP
 - Session grid only; Arrangement deferred
 
 ### M6 — Live engine
@@ -451,16 +485,22 @@ Patch files are decoded into opaque bytes before `load_state`; the host only cal
 - Lookahead horizon `min(lookahead, next_boundary)`; prepare-then-publish graph swap
 - Enforce the real-time contract (no allocation, locks, I/O, logging, or panics on the audio thread)
 - Follow actions; panic via `CLAP_EVENT_NOTE_CHOKE`
-- NDJSON Unix socket, state stream, `hello` snapshot
+- No Unix socket/NDJSON state stream in v1
 
-### M7 — Neovim plugin
-- Lua: revision-guarded in-buffer highlights, Now Playing and Session grid panels, keymaps and buttons
-- `--validate` CLI
+### M7 — Mandatory Rust TUI
+- `codebeat tui project.yaml`: engine and TUI in one process with direct Rust state/control
+- Session grid with active/queued highlights, now-playing and transport status
+- Scene/clip/track launches, play/stop, panic, track/master mixer controls
+- Keyboard controls and mouse-clickable regions; terminal split/SSH friendly
 
-### M8 — Polish
+### M8 — LSP server
+- `codebeat lsp --stdio`: JSON-RPC LSP over stdio sharing the YAML compiler/spans
+- Diagnostics on open/change/save, completion, hover, document symbols, go-to-definition
+- Documented Neovim native-LSP configuration; no Lua UI plugin, in-buffer highlights, panels, keymaps/buttons, or playback state stream
+
+### M9 — Polish
 - `codebeat scan` (optional bundle discovery)
 - Host supervision/restart with state restore
-- Rust TUI (optional)
 - Documentation and example project YAML
 
 ---
@@ -471,7 +511,8 @@ Patch files are decoded into opaque bytes before `load_state`; the host only cal
 - PipeWire 1.6.12 running; clock 48 kHz, quantum 1024 (min 32, max 2048); JACK via PipeWire-jack (`jack` pkg-config 3.1612.0)
 - PipeWire tools (`pw-link`, `pw-cli`, `pw-dump`, `pw-record`, `pw-metadata`)
 - Installed CLAP bundles: `Surge XT.clap`, `Surge XT Effects.clap`, `Dexed.clap`, `Stochas.clap` (JUCE); `Cardinal.clap/` directory with `Cardinal`, `CardinalSynth`, `CardinalFX` (DPF)
-- Crates: `clack-host 0.2`, `clack-extensions 0.2`, `jack 0.14`
+- Implemented crates: `clack-host 0.2` (vendored patch), `clack-extensions 0.2`, `jack 0.14`
+- Planned UI/editor crates (pure Rust): `ratatui` + `crossterm` for the TUI; `lsp-server` + `lsp-types` for LSP over stdio
 
 ---
 
@@ -480,14 +521,17 @@ Patch files are decoded into opaque bytes before `load_state`; the host only cal
 None remain open.
 
 - **AudioBuffers representation:** host-owned planar buffers (`Vec<f32>` per channel, handed to the plugin as `&mut [f32]`).
-- **Pattern compiler location:** a module inside the `codebeat` binary crate — not a separate crate.
+- **Pattern/clip compiler location:** a module inside the `codebeat` binary crate — not a separate crate.
+- **Clip semantics:** clips use Scribbletune's approach and documented semantics (notes, `x`/`-`/`_`/`R`/nested `[...]` pattern, `subdiv`, `shuffle`, `sizzle`/`sizzleReps`, `accent`/`amp`/`accentLow`, `randomNotes`), implemented in pure Rust with no JS runtime. A clip iteration's length derives from its pattern and subdivision; `cycles` repeats it; event frames compute from absolute cycle positions. Fixed 4/4 for v1; `c4` = MIDI 60; a `cps` change starts a new tempo epoch at a cycle boundary.
+- **Clip randomness:** `R` and `shuffle` are deterministic via `seed`, defaulting to a hash of clip name and absolute cycle iteration index, so hot reloads and tests are reproducible.
 - **Variable block size:** supported (`min_frames_count < max_frames_count`); sizes must be multiples of the coarsest measured grid.
 - **Limiter:** built-in lookahead limiter in Rust on the master bus.
-- **Pattern semantics:** the pattern fills one cycle and repeats for `cycles` cycles, computed from absolute cycle positions (§4.3); `c4` = MIDI 60. A `cps` change starts a new tempo epoch at a cycle boundary.
 - **Session vs Arrangement:** Session grid only for v1; Arrangement post-v1.
 - **First milestone:** audible via JACK (load Surge XT, play a note through PipeWire-JACK).
 - **Patches:** opaque CLAP state bytes; no `.fxp`/`.sub3` decoding.
-- **UI order:** Neovim plugin first; Rust TUI optional/later.
+- **Editor integration:** Neovim and other editors use the LSP server `codebeat lsp --stdio` for language intelligence only (diagnostics, completion, hover, document symbols, go-to-definition). No Neovim Lua UI plugin, revision-guarded in-buffer highlights, Now Playing/Session grid panels, editor keymaps/buttons, or playback state stream.
+- **UI order:** the Rust TUI is mandatory and is the primary live UI (M7); the LSP server follows (M8). The TUI keeps its own playback key controls and clickable regions.
+- **Playback control transport:** no Unix socket/NDJSON protocol in v1. The CLI and TUI call the in-process Rust API directly; `codebeat play project.yaml` is headless.
 - **Note port dialect:** negotiated per port from `clap_note_port_info.supported_dialects` — use `preferred_dialect` if supported, otherwise CLAP dialect if offered, otherwise MIDI. MIDI here is only a CLAP note-event encoding (no external MIDI in v1); SysEx, MIDI 2 and MPE are unused.
 - **Timing policy:** exact-frame events plus the measured `HostProfile`, compensated per track with `never_early` (`ceil`); `nearest` is the opt-out.
 - **Plugin GUIs:** `clap.gui` is returned as `NULL` and logged until wanted; the main-loop set exists so GUI hosting can be added without redesigning.
