@@ -1,6 +1,8 @@
 use crate::bundle::{load_bundle_entries, select_plugin};
 use crate::error::ClapHostError;
-use crate::host::{CodebeatHost, CodebeatHostMainThread, CodebeatHostShared};
+use crate::host::{
+    CodebeatHost, CodebeatHostAudioProcessor, CodebeatHostMainThread, CodebeatHostShared,
+};
 use crate::mixer::TrackMixer;
 use crate::processor::{ClapPluginProcessor, NoteInputConfig};
 use crate::types::{
@@ -13,10 +15,29 @@ use clack_extensions::note_ports::{
     NoteDialect, NotePortInfo, NotePortInfoBuffer, PluginNotePorts,
 };
 use clack_extensions::params::{ParamInfoBuffer, PluginParams};
+#[cfg(unix)]
+use clack_extensions::posix_fd::{FdFlags, PluginPosixFd};
 use clack_extensions::state::PluginState;
+use clack_extensions::timer::{PluginTimer, TimerId};
 use clack_host::prelude::*;
 use std::io::Cursor;
 use std::path::Path;
+use std::time::Duration;
+
+/// Summary of one main-thread event-loop service pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MainThreadService {
+    /// Number of plugin `on_main_thread` callbacks invoked.
+    pub callbacks: u32,
+    /// Number of plugin timer ticks dispatched.
+    pub timers: u32,
+    /// Number of POSIX fd events dispatched.
+    pub fd_events: u32,
+    /// Number of plugin `request_restart` requests observed.
+    pub restart_requests: u32,
+    /// Number of plugin `request_process` requests observed.
+    pub process_requests: u32,
+}
 
 /// Main-thread handle to one loaded CLAP plugin instance.
 pub struct ClapPluginSession {
@@ -256,26 +277,127 @@ impl ClapPluginSession {
         self.shared.take_latency_changed()
     }
 
-    /// Activates and starts processing, returning the audio-thread handle.
+    /// Returns and clears the plugin's `request_restart` notification.
+    pub fn take_restart_requested(&self) -> bool {
+        self.shared.take_restart_requested()
+    }
+
+    /// Returns and clears the plugin's `request_process` notification.
+    pub fn take_process_requested(&self) -> bool {
+        self.shared.take_process_requested()
+    }
+
+    /// Returns and clears the plugin's `request_callback` notification.
+    pub fn take_callback_requested(&self) -> bool {
+        self.shared.take_callback_requested()
+    }
+
+    /// Services the main-thread event loop for up to `timeout`.
+    ///
+    /// This handles pending `on_main_thread` callbacks, `request_restart` /
+    /// `request_process` notifications, due timers (`clap.timer-support`), and
+    /// ready file descriptors (`clap.posix-fd-support`). Must be called on the
+    /// same thread that created the session.
+    pub fn poll_main_thread(&mut self, timeout: Duration) -> MainThreadService {
+        let mut summary = MainThreadService::default();
+        let mut wait_timeout = timeout;
+
+        for _ in 0..8 {
+            if self.handle_pending_main_thread_flags(&mut summary) {
+                wait_timeout = Duration::ZERO;
+            }
+
+            let events = self.shared.wait_for_events(wait_timeout);
+            wait_timeout = Duration::ZERO;
+
+            if !events.timers.is_empty() {
+                self.dispatch_timers(&events.timers, &mut summary);
+            }
+            #[cfg(unix)]
+            if !events.fd_events.is_empty() {
+                self.dispatch_fd_events(&events.fd_events, &mut summary);
+            }
+
+            if events.woken || self.shared.has_pending_main_thread_flags() {
+                continue;
+            }
+            break;
+        }
+
+        summary
+    }
+
+    /// Non-blocking alias for [`Self::poll_main_thread`].
+    pub fn service_main_thread(&mut self) -> MainThreadService {
+        self.poll_main_thread(Duration::ZERO)
+    }
+
+    fn handle_pending_main_thread_flags(&mut self, summary: &mut MainThreadService) -> bool {
+        let mut handled = false;
+        if self.shared.take_callback_requested() {
+            self.instance.call_on_main_thread_callback();
+            summary.callbacks += 1;
+            handled = true;
+        }
+        if self.shared.take_restart_requested() {
+            self.shared.log_info("plugin requested restart");
+            summary.restart_requests += 1;
+            handled = true;
+        }
+        if self.shared.take_process_requested() {
+            self.shared.log_info("plugin requested process");
+            summary.process_requests += 1;
+            handled = true;
+        }
+        handled
+    }
+
+    fn dispatch_timers(&mut self, timer_ids: &[u32], summary: &mut MainThreadService) {
+        let handle = self.instance.plugin_handle();
+        let Some(timer) = handle.get_extension::<PluginTimer>() else {
+            return;
+        };
+        for &timer_id in timer_ids {
+            if !self.shared.is_timer_registered(timer_id) {
+                continue;
+            }
+            timer.on_timer(&handle, TimerId(timer_id));
+            summary.timers += 1;
+        }
+    }
+
+    #[cfg(unix)]
+    fn dispatch_fd_events(&mut self, events: &[(i32, u32)], summary: &mut MainThreadService) {
+        let handle = self.instance.plugin_handle();
+        let Some(posix_fd) = handle.get_extension::<PluginPosixFd>() else {
+            return;
+        };
+        for &(fd, bits) in events {
+            if !self.shared.is_fd_registered(fd) {
+                continue;
+            }
+            let flags = FdFlags::from_bits_truncate(bits);
+            posix_fd.on_fd(&handle, fd, flags);
+            summary.fd_events += 1;
+        }
+    }
+
+    /// Activates the plugin, returning the audio-thread handle.
+    ///
+    /// `start_processing` is deferred to the first [`PluginProcessor::process_block`]
+    /// call so it happens on the audio thread as required by CLAP.
     pub fn start(&mut self) -> Result<ClapPluginProcessor, ClapHostError> {
         let config = self.config;
         let stopped = self
             .instance
-            .activate(|_shared, _main| (), config)
+            .activate(
+                |_shared, main_thread| CodebeatHostAudioProcessor::new(main_thread),
+                config,
+            )
             .map_err(|e| ClapHostError::Activation(format!("{e}")))?;
 
-        let started = match stopped.start_processing() {
-            Ok(started) => started,
-            Err(err) => {
-                let message = format!("{err}");
-                let stopped = err.into_stopped_processor();
-                self.instance.deactivate(stopped);
-                return Err(ClapHostError::StartProcessing(message));
-            }
-        };
-
         Ok(ClapPluginProcessor::new(
-            started,
+            stopped,
             self.layout.clone(),
             self.main_output_index,
             self.note_input,
@@ -286,7 +408,7 @@ impl ClapPluginSession {
         ))
     }
 
-    /// Stops processing and deactivates the plugin on the main thread.
+    /// Stops processing (if still running) and deactivates the plugin.
     pub fn stop(&mut self, processor: ClapPluginProcessor) {
         let stopped = processor.stop();
         self.instance.deactivate(stopped);
@@ -424,6 +546,17 @@ mod tests {
     use crate::processor::PluginProcessor;
     use crate::{AudioBuffers, HostClock, ScheduledEvent};
     use std::collections::HashSet;
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::Instant;
+
+    // JUCE-based plugins share process-global state (notably their message
+    // manager), so tests that load real plugin bundles must not run on several
+    // "main threads" at once.
+    static PLUGIN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_plugin_tests() -> MutexGuard<'static, ()> {
+        PLUGIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn test_config() -> AudioConfig {
         AudioConfig {
@@ -444,6 +577,7 @@ mod tests {
 
     #[test]
     fn surge_xt_params_state_and_latency() {
+        let _plugin_guard = lock_plugin_tests();
         let Some(mut session) = maybe_load("/usr/lib/clap/Surge XT.clap") else {
             return;
         };
@@ -473,6 +607,7 @@ mod tests {
 
     #[test]
     fn dexed_params_and_state() {
+        let _plugin_guard = lock_plugin_tests();
         let Some(mut session) = maybe_load("/usr/lib/clap/Dexed.clap") else {
             return;
         };
@@ -485,6 +620,7 @@ mod tests {
 
     #[test]
     fn cardinal_params_are_plain_and_state_roundtrips() {
+        let _plugin_guard = lock_plugin_tests();
         let Some(mut session) = maybe_load("/usr/lib/clap/Cardinal.clap") else {
             return;
         };
@@ -505,6 +641,7 @@ mod tests {
 
     #[test]
     fn cardinal_param_event_updates_plain_value() {
+        let _plugin_guard = lock_plugin_tests();
         let Some(mut session) = maybe_load("/usr/lib/clap/Cardinal.clap") else {
             return;
         };
@@ -535,6 +672,7 @@ mod tests {
 
     #[test]
     fn track_mixer_is_applied_during_processing() {
+        let _plugin_guard = lock_plugin_tests();
         let Some(mut session) = maybe_load("/usr/lib/clap/Surge XT.clap") else {
             return;
         };
@@ -574,6 +712,7 @@ mod tests {
 
     #[test]
     fn shutdown_stops_processing_cleanly() {
+        let _plugin_guard = lock_plugin_tests();
         let Some(mut session) = maybe_load("/usr/lib/clap/Dexed.clap") else {
             return;
         };
@@ -582,5 +721,79 @@ mod tests {
         let clock = HostClock::new(48_000.0);
         clock.advance(128);
         assert_eq!(clock.clock_info().frame, 128);
+    }
+
+    #[test]
+    fn main_loop_dispatches_plugin_timer() {
+        let _plugin_guard = lock_plugin_tests();
+        let Some(mut session) = maybe_load("/usr/lib/clap/Dexed.clap") else {
+            return;
+        };
+        let started = Instant::now();
+        let mut ticks = 0;
+        while ticks == 0 && started.elapsed() < Duration::from_millis(500) {
+            ticks += session.poll_main_thread(Duration::from_millis(25)).timers;
+        }
+        assert!(ticks > 0, "expected at least one Dexed timer tick");
+    }
+
+    #[test]
+    fn installed_juce_and_dpf_plugins_load_and_process() {
+        let _plugin_guard = lock_plugin_tests();
+        let cases: &[(&str, Option<&str>)] = &[
+            ("/usr/lib/clap/Dexed.clap", None),
+            ("/usr/lib/clap/Stochas.clap", None),
+            ("/usr/lib/clap/Surge XT.clap", None),
+            ("/usr/lib/clap/Surge XT Effects.clap", None),
+            (
+                "/usr/lib/clap/Cardinal.clap",
+                Some("studio.kx.distrho.cardinal"),
+            ),
+            (
+                "/usr/lib/clap/Cardinal.clap",
+                Some("studio.kx.distrho.cardinal#synth"),
+            ),
+            (
+                "/usr/lib/clap/Cardinal.clap",
+                Some("studio.kx.distrho.cardinal#fx"),
+            ),
+        ];
+
+        let mut covered = 0;
+        for &(bundle, plugin_id) in cases {
+            if !Path::new(bundle).exists() {
+                eprintln!("skipping {}: bundle not installed", bundle);
+                continue;
+            }
+            let mut session = ClapPluginSession::load(bundle, plugin_id, test_config())
+                .unwrap_or_else(|err| panic!("load {bundle} ({plugin_id:?}): {err}"));
+            assert!(!session.layout().audio_outputs.is_empty());
+            let mut processor = session
+                .start()
+                .unwrap_or_else(|err| panic!("start {bundle} ({plugin_id:?}): {err}"));
+            let events = if session.layout().note_inputs.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    ScheduledEvent::note_on(0, 60, 0.8),
+                    ScheduledEvent::note_off(511, 60, 0.0),
+                ]
+            };
+            let mut audio = AudioBuffers::new(2, 1024);
+            for block in 0..2 {
+                audio.clear(1024);
+                processor
+                    .process_block(block * 1024, 1024, &events, &mut audio)
+                    .unwrap_or_else(|err| {
+                        panic!("process {bundle} ({plugin_id:?}) block {block}: {err}")
+                    });
+                let _ = session.poll_main_thread(Duration::from_millis(5));
+            }
+            session.stop(processor);
+            covered += 1;
+        }
+        if covered == 0 {
+            eprintln!("skipping plugin coverage: no known bundles installed");
+        }
     }
 }

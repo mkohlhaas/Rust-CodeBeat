@@ -1,0 +1,29 @@
+[package]
+name = "clack-host"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/prokopyl/clack"
+description = "Low-level, safe Rust wrappers to create audio plugin hosts using the CLAP audio plugin API."
+categories = ["api-bindings", "multimedia::audio"]
+keywords = ["clap", "audio", "plugin", "host", "bindings"]
+authors = ["Adrien Prokopowicz <prokopylmc@gmail.com>"]
+publish = false
+
+[lib]
+name = "clack_host"
+path = "src/lib.rs"
+
+[dependencies]
+clack-common = "0.2.0"
+clap-sys = "0.5.0"
+libloading = { version = "=0.8", optional = true }
+
+[features]
+default = ["libloading"]
+libloading = ["dep:libloading"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "allow"
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("clack-plugin"))'] }

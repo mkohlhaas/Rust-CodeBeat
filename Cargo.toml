@@ -2,6 +2,9 @@
 members = ["crates/clap-host", "crates/codebeat"]
 resolver = "3"
 
+[patch.crates-io]
+clack-host = { path = "vendor/clack-host" }
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

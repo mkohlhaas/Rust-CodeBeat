@@ -16,4 +16,8 @@ clack-extensions = { version = "0.2", features = [
     "latency",
     "thread-check",
     "log",
+    "timer",
+    "posix-fd",
+    "thread-pool",
 ] }
+libc = "0.2"

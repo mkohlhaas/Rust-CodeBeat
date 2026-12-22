@@ -1,5 +1,5 @@
 use crate::events::{EventKind, ScheduledEvent};
-use crate::host::{AudioThreadGuard, CodebeatHost, CodebeatHostShared};
+use crate::host::{AudioThreadGuard, CodebeatHost, CodebeatHostShared, ProcessCallGuard};
 use crate::mixer::TrackMixer;
 use crate::types::{AudioBuffers, AudioError, HostProfile, NegotiatedNoteDialect, PortLayout};
 use clack_common::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
@@ -39,7 +39,7 @@ pub trait PluginProcessor: Send {
 
 /// A started CLAP plugin plus all host-owned buffers it needs.
 pub struct ClapPluginProcessor {
-    started: StartedPluginAudioProcessor<CodebeatHost>,
+    audio_processor: PluginAudioProcessor<CodebeatHost>,
     layout: PortLayout,
     main_output_index: usize,
     note_input: Option<NoteInputConfig>,
@@ -58,7 +58,7 @@ pub struct ClapPluginProcessor {
 impl ClapPluginProcessor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        started: StartedPluginAudioProcessor<CodebeatHost>,
+        stopped: StoppedPluginAudioProcessor<CodebeatHost>,
         layout: PortLayout,
         main_output_index: usize,
         note_input: Option<NoteInputConfig>,
@@ -95,7 +95,7 @@ impl ClapPluginProcessor {
             AudioPorts::with_capacity(output_channel_count, layout.audio_outputs.len());
 
         Self {
-            started,
+            audio_processor: PluginAudioProcessor::Stopped(stopped),
             layout,
             main_output_index,
             note_input,
@@ -113,7 +113,22 @@ impl ClapPluginProcessor {
     }
 
     pub(crate) fn stop(self) -> StoppedPluginAudioProcessor<CodebeatHost> {
-        self.started.stop_processing()
+        let _audio_thread_guard = AudioThreadGuard::enter();
+        match self.audio_processor {
+            PluginAudioProcessor::Started(started) => started.stop_processing(),
+            PluginAudioProcessor::Stopped(stopped) => stopped,
+        }
+    }
+
+    /// Stops processing while still on the audio thread.
+    ///
+    /// Calling this before the JACK callback is torn down keeps
+    /// `clap_plugin.stop_processing` on the audio thread as CLAP requires.
+    pub fn stop_processing(&mut self) {
+        if self.audio_processor.is_started() {
+            let _audio_thread_guard = AudioThreadGuard::enter();
+            let _ = self.audio_processor.stop_processing();
+        }
     }
 }
 
@@ -138,7 +153,7 @@ impl PluginProcessor for ClapPluginProcessor {
         let _audio_thread_guard = AudioThreadGuard::enter();
 
         let Self {
-            started,
+            audio_processor,
             layout: _,
             main_output_index,
             note_input,
@@ -155,6 +170,15 @@ impl PluginProcessor for ClapPluginProcessor {
         } = self;
         let note_input = *note_input;
 
+        // CLAP requires start_processing to happen on the audio thread. The
+        // session only activates the plugin on the main thread; processing is
+        // started lazily here on the first block.
+        if !audio_processor.is_started() {
+            audio_processor.start_processing().map_err(|_| {
+                AudioError::ProcessingFailed("failed to start processing".to_string())
+            })?;
+        }
+
         // Service a pending params.flush request from the plugin before
         // processing event changes for this block.
         if shared.take_params_flush_requested() {
@@ -162,13 +186,12 @@ impl PluginProcessor for ClapPluginProcessor {
             output_events.clear();
             let input_events_view = input_events.as_input();
             let mut output_events_view = output_events.as_output();
-            let params = started.plugin_handle().get_extension::<PluginParams>();
-            if let Some(params) = params {
-                params.flush_active(
-                    &mut started.plugin_handle(),
-                    &input_events_view,
-                    &mut output_events_view,
-                );
+            if let Ok(started) = audio_processor.as_started_mut() {
+                let mut handle = started.plugin_handle();
+                let params = handle.get_extension::<PluginParams>();
+                if let Some(params) = params {
+                    params.flush_active(&mut handle, &input_events_view, &mut output_events_view);
+                }
             }
         }
 
@@ -262,16 +285,21 @@ impl PluginProcessor for ClapPluginProcessor {
         });
         let mut audio_outputs = clap_output_ports.with_output_buffers(output_port_buffers);
 
-        started
-            .process(
-                &audio_inputs,
-                &mut audio_outputs,
-                &input_events_view,
-                &mut output_events_view,
-                Some(block_start),
-                None,
-            )
-            .map_err(|e| AudioError::ProcessingFailed(format!("{e:?}")))?;
+        {
+            let _process_call_guard = ProcessCallGuard::enter();
+            audio_processor
+                .as_started_mut()
+                .map_err(|e| AudioError::ProcessingFailed(format!("{e}")))?
+                .process(
+                    &audio_inputs,
+                    &mut audio_outputs,
+                    &input_events_view,
+                    &mut output_events_view,
+                    Some(block_start),
+                    None,
+                )
+                .map_err(|e| AudioError::ProcessingFailed(format!("{e:?}")))?;
+        }
 
         // Mix the main output port into the master planar buffer.
         let Some(main_port) = output_audio_ports.get(*main_output_index) else {

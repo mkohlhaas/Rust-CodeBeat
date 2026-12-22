@@ -7,7 +7,9 @@ use profiles::{ProfileSource, ProfileStore};
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use timing::{TimingPolicy, compensate_frame};
 
 mod probe;
@@ -249,6 +251,8 @@ fn run_play(args: PlayArgs) -> Result<(), Box<dyn Error>> {
         gain: args.master_gain,
         mute: args.master_mute,
     });
+    let stop_frame = (run_secs * f64::from(sample_rate)).ceil() as u64;
+    let rendered_frames = Arc::new(AtomicU64::new(0));
     let playback = Playback {
         processor: Some(processor),
         master: AudioBuffers::new(2, MAX_FRAMES as usize),
@@ -258,6 +262,8 @@ fn run_play(args: PlayArgs) -> Result<(), Box<dyn Error>> {
         out_l,
         out_r,
         frame_pos: 0,
+        stop_frame,
+        rendered_frames: Arc::clone(&rendered_frames),
         last_error: None,
     };
 
@@ -277,7 +283,20 @@ fn run_play(args: PlayArgs) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    std::thread::sleep(Duration::from_secs_f64(run_secs));
+    // JACK runs the audio callback while the main thread services the plugin's
+    // main-thread event loop (timers, POSIX fds, and on_main_thread callbacks).
+    // Wait until the audio callback has processed the final block and stopped
+    // processing on the audio thread, with a safety margin if the graph stalls.
+    let deadline = Instant::now() + Duration::from_secs_f64(run_secs + 1.0);
+    loop {
+        let now = Instant::now();
+        if rendered_frames.load(Ordering::Acquire) >= stop_frame || now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let timeout = remaining.min(Duration::from_millis(20));
+        let _service = session.poll_main_thread(timeout);
+    }
 
     let (_client, _notification, mut playback) = active.deactivate()?;
     let clock_info = playback.clock_info();
@@ -623,6 +642,8 @@ struct Playback {
     out_l: jack::Port<jack::AudioOut>,
     out_r: jack::Port<jack::AudioOut>,
     frame_pos: u64,
+    stop_frame: u64,
+    rendered_frames: Arc<AtomicU64>,
     last_error: Option<AudioError>,
 }
 
@@ -644,6 +665,8 @@ impl jack::ProcessHandler for Playback {
             out_l,
             out_r,
             frame_pos,
+            stop_frame,
+            rendered_frames,
             last_error,
         } = self;
 
@@ -659,6 +682,18 @@ impl jack::ProcessHandler for Playback {
                     capacity: master.max_frames(),
                 });
             }
+            return jack::Control::Continue;
+        }
+
+        if *frame_pos >= *stop_frame {
+            if let Some(processor) = processor.as_mut() {
+                processor.stop_processing();
+            }
+            out_l_buf.fill(0.0);
+            out_r_buf.fill(0.0);
+            *frame_pos += n_frames as u64;
+            clock.set_frame(*frame_pos);
+            rendered_frames.store(*frame_pos, Ordering::Release);
             return jack::Control::Continue;
         }
 
@@ -685,6 +720,14 @@ impl jack::ProcessHandler for Playback {
 
         *frame_pos += n_frames as u64;
         clock.set_frame(*frame_pos);
+        if *frame_pos >= *stop_frame
+            && let Some(processor) = processor.as_mut()
+        {
+            // Stop on the audio thread as CLAP requires; deactivation happens
+            // later on the main thread.
+            processor.stop_processing();
+        }
+        rendered_frames.store(*frame_pos, Ordering::Release);
         jack::Control::Continue
     }
 }

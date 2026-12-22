@@ -5,6 +5,7 @@ mod clock;
 mod error;
 mod events;
 mod host;
+mod main_loop;
 mod mixer;
 mod processor;
 mod session;
@@ -18,7 +19,7 @@ pub use mixer::{
     LookaheadLimiter, MasterBus, MasterMixer, TrackMixer,
 };
 pub use processor::{ClapPluginProcessor, PluginProcessor};
-pub use session::ClapPluginSession;
+pub use session::{ClapPluginSession, MainThreadService};
 pub use types::{
     Anchor, AudioBuffers, AudioConfig, AudioError, AudioPortLayout, HostParamInfo, HostProfile,
     NegotiatedNoteDialect, NotePortLayout, PortLayout, Rounding,
