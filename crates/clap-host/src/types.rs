@@ -50,6 +50,11 @@ impl AudioBuffers {
         &mut self.channels[index]
     }
 
+    /// Mutable access to all channels.
+    pub fn channels_mut(&mut self) -> &mut [Vec<f32>] {
+        &mut self.channels
+    }
+
     /// Adds `other` into `self` for the first `frames` frames.
     pub fn mix_from(&mut self, other: &AudioBuffers, frames: usize) {
         let pairs = self.channels.iter_mut().zip(other.channels.iter());
@@ -80,7 +85,10 @@ impl Display for AudioError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ProcessingFailed(msg) => write!(f, "plugin processing failed: {msg}"),
-            Self::FramesExceedCapacity { requested, capacity } => write!(
+            Self::FramesExceedCapacity {
+                requested,
+                capacity,
+            } => write!(
                 f,
                 "requested {requested} frames, but host buffers only hold {capacity}"
             ),
@@ -144,6 +152,37 @@ pub struct NotePortLayout {
     pub id: u32,
     pub name: String,
     pub dialect: NegotiatedNoteDialect,
+}
+
+/// Metadata describing one CLAP parameter. Values are plain CLAP values, not
+/// normalised to `0.0..=1.0`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostParamInfo {
+    pub id: u32,
+    pub name: String,
+    pub module: String,
+    pub min_value: f64,
+    pub max_value: f64,
+    pub default_value: f64,
+    /// Raw CLAP parameter-info flag bits.
+    pub flags: u32,
+}
+
+impl HostParamInfo {
+    pub fn is_stepped(&self) -> bool {
+        use clack_extensions::params::ParamInfoFlags;
+        self.flags & ParamInfoFlags::IS_STEPPED.bits() != 0
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        use clack_extensions::params::ParamInfoFlags;
+        self.flags & ParamInfoFlags::IS_READONLY.bits() != 0
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        use clack_extensions::params::ParamInfoFlags;
+        self.flags & ParamInfoFlags::IS_HIDDEN.bits() != 0
+    }
 }
 
 /// Declared port layout, used for buffer allocation.

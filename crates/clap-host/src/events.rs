@@ -20,11 +20,19 @@ impl ScheduledEvent {
             kind: EventKind::NoteOff { key, velocity },
         }
     }
+
+    pub fn param_value(frame: u64, id: u32, value: f64) -> Self {
+        Self {
+            frame,
+            kind: EventKind::ParamValue { id, value },
+        }
+    }
 }
 
-/// Events understood by the M1 host.
+/// Events understood by the host.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EventKind {
     NoteOn { key: u8, velocity: f32 },
     NoteOff { key: u8, velocity: f32 },
+    ParamValue { id: u32, value: f64 },
 }

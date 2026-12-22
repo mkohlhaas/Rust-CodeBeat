@@ -11,5 +11,9 @@ clack-extensions = { version = "0.2", features = [
     "clack-host",
     "audio-ports",
     "note-ports",
+    "params",
+    "state",
+    "latency",
+    "thread-check",
     "log",
 ] }

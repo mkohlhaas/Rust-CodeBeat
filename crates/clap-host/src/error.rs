@@ -13,6 +13,8 @@ pub enum ClapHostError {
     Activation(String),
     StartProcessing(String),
     Processing(String),
+    UnsupportedExtension(String),
+    State(String),
 }
 
 impl Display for ClapHostError {
@@ -30,6 +32,8 @@ impl Display for ClapHostError {
             Self::Activation(msg) => write!(f, "failed to activate plugin: {msg}"),
             Self::StartProcessing(msg) => write!(f, "failed to start plugin processing: {msg}"),
             Self::Processing(msg) => write!(f, "plugin processing failed: {msg}"),
+            Self::UnsupportedExtension(msg) => write!(f, "unsupported extension: {msg}"),
+            Self::State(msg) => write!(f, "plugin state error: {msg}"),
         }
     }
 }

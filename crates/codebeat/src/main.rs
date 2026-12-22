@@ -1,6 +1,7 @@
 use clap_host::{
     Anchor, AudioBuffers, AudioConfig, AudioError, ClapPluginProcessor, ClapPluginSession,
-    HostProfile, PluginProcessor, Rounding, ScheduledEvent,
+    ClockInfo, HostClock, HostProfile, MasterBus, MasterMixer, PluginProcessor, Rounding,
+    ScheduledEvent, TrackMixer,
 };
 use profiles::{ProfileSource, ProfileStore};
 use std::error::Error;
@@ -22,6 +23,12 @@ struct PlayArgs {
     duration: Option<f64>,
     no_connect: bool,
     timing_policy: TimingPolicy,
+    gain: f32,
+    pan: f32,
+    mute: bool,
+    master_gain: f32,
+    master_mute: bool,
+    state: Option<PathBuf>,
 }
 
 struct ProbeArgs {
@@ -29,9 +36,22 @@ struct ProbeArgs {
     plugin_id: Option<String>,
 }
 
+struct SaveStateArgs {
+    bundle: PathBuf,
+    plugin_id: Option<String>,
+    output: PathBuf,
+}
+
+struct ParamsArgs {
+    bundle: PathBuf,
+    plugin_id: Option<String>,
+}
+
 enum Command {
     Play(PlayArgs),
     Probe(ProbeArgs),
+    SaveState(SaveStateArgs),
+    Params(ParamsArgs),
 }
 
 fn main() {
@@ -45,7 +65,70 @@ fn run() -> Result<(), Box<dyn Error>> {
     match parse_args()? {
         Command::Play(args) => run_play(args),
         Command::Probe(args) => run_probe(args),
+        Command::SaveState(args) => run_save_state(args),
+        Command::Params(args) => run_params(args),
     }
+}
+
+fn default_audio_config() -> AudioConfig {
+    AudioConfig {
+        sample_rate: 48_000.0,
+        min_frames_count: MIN_FRAMES,
+        max_frames_count: MAX_FRAMES,
+    }
+}
+
+fn run_save_state(args: SaveStateArgs) -> Result<(), Box<dyn Error>> {
+    let mut session = ClapPluginSession::load(
+        &args.bundle,
+        args.plugin_id.as_deref(),
+        default_audio_config(),
+    )?;
+    let bytes = session.save_state()?;
+    std::fs::write(&args.output, &bytes)?;
+    println!(
+        "saved {} bytes from {} [{}] v{} to {}",
+        bytes.len(),
+        session.plugin_name(),
+        session.plugin_id(),
+        session.plugin_version(),
+        args.output.display()
+    );
+    Ok(())
+}
+
+fn run_params(args: ParamsArgs) -> Result<(), Box<dyn Error>> {
+    let mut session = ClapPluginSession::load(
+        &args.bundle,
+        args.plugin_id.as_deref(),
+        default_audio_config(),
+    )?;
+    let params = session.param_list()?;
+    if params.is_empty() {
+        println!("{} has no parameters", session.plugin_name());
+        return Ok(());
+    }
+    for param in params {
+        let value = session
+            .param_value(param.id)?
+            .map_or_else(|| "none".to_string(), |value| value.to_string());
+        let path = if param.module.is_empty() {
+            param.name.clone()
+        } else {
+            format!("{}/{}", param.module, param.name)
+        };
+        println!(
+            "{}\t{}\tvalue={}\tmin={} max={} default={}\tflags=0x{:x}",
+            param.id,
+            path,
+            value,
+            param.min_value,
+            param.max_value,
+            param.default_value,
+            param.flags
+        );
+    }
+    Ok(())
 }
 
 fn run_probe(args: ProbeArgs) -> Result<(), Box<dyn Error>> {
@@ -128,6 +211,20 @@ fn run_play(args: PlayArgs) -> Result<(), Box<dyn Error>> {
         }
     };
     session.set_profile(profile);
+    session.set_mixer(TrackMixer {
+        gain: args.gain,
+        pan: args.pan,
+        mute: args.mute,
+    });
+    if let Some(state_path) = &args.state {
+        let bytes = std::fs::read(state_path)?;
+        session.load_state(&bytes)?;
+        eprintln!(
+            "loaded state: {} ({} bytes)",
+            state_path.display(),
+            bytes.len()
+        );
+    }
 
     let out_l = client.register_port("out_l", jack::AudioOut::default())?;
     let out_r = client.register_port("out_r", jack::AudioOut::default())?;
@@ -147,9 +244,16 @@ fn run_play(args: PlayArgs) -> Result<(), Box<dyn Error>> {
     };
 
     let processor = session.start()?;
+    let mut master_bus = MasterBus::new(f64::from(sample_rate));
+    master_bus.set_mixer(MasterMixer {
+        gain: args.master_gain,
+        mute: args.master_mute,
+    });
     let playback = Playback {
         processor: Some(processor),
         master: AudioBuffers::new(2, MAX_FRAMES as usize),
+        master_bus,
+        clock: HostClock::new(f64::from(sample_rate)),
         events,
         out_l,
         out_r,
@@ -176,13 +280,17 @@ fn run_play(args: PlayArgs) -> Result<(), Box<dyn Error>> {
     std::thread::sleep(Duration::from_secs_f64(run_secs));
 
     let (_client, _notification, mut playback) = active.deactivate()?;
+    let clock_info = playback.clock_info();
     if let Some(processor) = playback.processor.take() {
-        session.stop(processor);
+        session.shutdown(processor);
     }
     if let Some(err) = playback.last_error {
         return Err(Box::new(err));
     }
-    eprintln!("done: rendered {:.2}s of audio", run_secs);
+    eprintln!(
+        "done: rendered {:.2}s of audio ({} frames)",
+        run_secs, clock_info.frame
+    );
     Ok(())
 }
 
@@ -198,8 +306,10 @@ fn parse_args() -> Result<Command, Box<dyn Error>> {
         }
         "play" => Ok(Command::Play(parse_play_args(args)?)),
         "probe" => Ok(Command::Probe(parse_probe_args(args)?)),
+        "save_state" => Ok(Command::SaveState(parse_save_state_args(args)?)),
+        "params" => Ok(Command::Params(parse_params_args(args)?)),
         other => Err(cli_error(&format!(
-            "unknown command {other:?}; expected `play` or `probe`"
+            "unknown command {other:?}; expected `play`, `probe`, `save_state` or `params`"
         ))),
     }
 }
@@ -211,6 +321,12 @@ fn parse_play_args(args: impl Iterator<Item = String>) -> Result<PlayArgs, Box<d
     let mut duration: Option<f64> = None;
     let mut no_connect = false;
     let mut timing_policy = TimingPolicy::default();
+    let mut gain = 1.0f32;
+    let mut pan = 0.0f32;
+    let mut mute = false;
+    let mut master_gain = 1.0f32;
+    let mut master_mute = false;
+    let mut state: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -235,6 +351,42 @@ fn parse_play_args(args: impl Iterator<Item = String>) -> Result<PlayArgs, Box<d
                         .parse::<f64>()
                         .map_err(|_| cli_error("--duration must be a number"))?,
                 );
+            }
+            "--gain" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--gain requires a number"))?;
+                gain = value
+                    .parse::<f32>()
+                    .map_err(|_| cli_error("--gain must be a number"))?;
+            }
+            "--pan" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--pan requires a number"))?;
+                pan = value
+                    .parse::<f32>()
+                    .map_err(|_| cli_error("--pan must be a number"))?;
+            }
+            "--mute" => {
+                mute = true;
+            }
+            "--master-gain" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--master-gain requires a number"))?;
+                master_gain = value
+                    .parse::<f32>()
+                    .map_err(|_| cli_error("--master-gain must be a number"))?;
+            }
+            "--master-mute" => {
+                master_mute = true;
+            }
+            "--state" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--state requires a path"))?;
+                state = Some(PathBuf::from(value));
             }
             "--no-connect" => {
                 no_connect = true;
@@ -262,7 +414,105 @@ fn parse_play_args(args: impl Iterator<Item = String>) -> Result<PlayArgs, Box<d
         duration,
         no_connect,
         timing_policy,
+        gain,
+        pan,
+        mute,
+        master_gain,
+        master_mute,
+        state,
     })
+}
+
+fn parse_save_state_args(
+    args: impl Iterator<Item = String>,
+) -> Result<SaveStateArgs, Box<dyn Error>> {
+    let mut args = args;
+    let mut bundle: Option<PathBuf> = None;
+    let mut plugin_id: Option<String> = None;
+    let mut output: Option<PathBuf> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bundle" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--bundle requires a path"))?;
+                bundle = Some(PathBuf::from(value));
+            }
+            "--plugin-id" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--plugin-id requires a value"))?;
+                plugin_id = Some(value);
+            }
+            "--output" | "-o" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--output requires a path"))?;
+                output = Some(PathBuf::from(value));
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                return Err(cli_error(&format!("unknown argument {other:?}")));
+            }
+            other => {
+                if bundle.is_some() {
+                    return Err(cli_error(&format!("unexpected argument {other:?}")));
+                }
+                bundle = Some(PathBuf::from(other));
+            }
+        }
+    }
+
+    let bundle = bundle.ok_or_else(|| cli_error("save_state requires a bundle path"))?;
+    let output = output.ok_or_else(|| cli_error("save_state requires --output <path>"))?;
+    Ok(SaveStateArgs {
+        bundle,
+        plugin_id,
+        output,
+    })
+}
+
+fn parse_params_args(args: impl Iterator<Item = String>) -> Result<ParamsArgs, Box<dyn Error>> {
+    let mut args = args;
+    let mut bundle: Option<PathBuf> = None;
+    let mut plugin_id: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bundle" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--bundle requires a path"))?;
+                bundle = Some(PathBuf::from(value));
+            }
+            "--plugin-id" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| cli_error("--plugin-id requires a value"))?;
+                plugin_id = Some(value);
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                return Err(cli_error(&format!("unknown argument {other:?}")));
+            }
+            other => {
+                if bundle.is_some() {
+                    return Err(cli_error(&format!("unexpected argument {other:?}")));
+                }
+                bundle = Some(PathBuf::from(other));
+            }
+        }
+    }
+
+    let bundle = bundle.ok_or_else(|| cli_error("params requires a bundle path"))?;
+    Ok(ParamsArgs { bundle, plugin_id })
 }
 
 fn parse_probe_args(args: impl Iterator<Item = String>) -> Result<ProbeArgs, Box<dyn Error>> {
@@ -307,8 +557,11 @@ fn parse_probe_args(args: impl Iterator<Item = String>) -> Result<ProbeArgs, Box
 fn usage() -> String {
     [
         "usage:",
-        "  codebeat play --bundle <path> [--plugin-id <id>] [--duration <secs>] [--no-connect] [--timing-policy <never-early|nearest>]",
+        "  codebeat play --bundle <path> [--plugin-id <id>] [--duration <secs>] [--no-connect] [--state <file>]",
+        "                [--gain <n>] [--pan <n>] [--mute] [--master-gain <n>] [--master-mute] [--timing-policy <never-early|nearest>]",
         "  codebeat probe <bundle> [--plugin-id <id>]",
+        "  codebeat save_state <bundle> --output <file> [--plugin-id <id>]",
+        "  codebeat params <bundle> [--plugin-id <id>]",
     ]
     .join("\n")
 }
@@ -364,11 +617,19 @@ fn note_sequence(sample_rate: u64) -> Vec<ScheduledEvent> {
 struct Playback {
     processor: Option<ClapPluginProcessor>,
     master: AudioBuffers,
+    master_bus: MasterBus,
+    clock: HostClock,
     events: Vec<ScheduledEvent>,
     out_l: jack::Port<jack::AudioOut>,
     out_r: jack::Port<jack::AudioOut>,
     frame_pos: u64,
     last_error: Option<AudioError>,
+}
+
+impl Playback {
+    fn clock_info(&self) -> ClockInfo {
+        self.clock.clock_info()
+    }
 }
 
 impl jack::ProcessHandler for Playback {
@@ -377,6 +638,8 @@ impl jack::ProcessHandler for Playback {
         let Self {
             processor,
             master,
+            master_bus,
+            clock,
             events,
             out_l,
             out_r,
@@ -403,6 +666,7 @@ impl jack::ProcessHandler for Playback {
         if let Some(processor) = processor.as_mut() {
             match processor.process_block(*frame_pos, n_frames, events, master) {
                 Ok(()) => {
+                    master_bus.process(master, n_frames);
                     out_l_buf.copy_from_slice(&master.channel(0)[..n_frames]);
                     out_r_buf.copy_from_slice(&master.channel(1)[..n_frames]);
                 }
@@ -420,6 +684,7 @@ impl jack::ProcessHandler for Playback {
         }
 
         *frame_pos += n_frames as u64;
+        clock.set_frame(*frame_pos);
         jack::Control::Continue
     }
 }

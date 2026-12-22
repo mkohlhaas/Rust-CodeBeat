@@ -1,12 +1,12 @@
-use clack_common::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent};
-use clack_host::prelude::*;
 use crate::events::{EventKind, ScheduledEvent};
-use crate::host::CodebeatHost;
-use crate::types::{
-    AudioBuffers, AudioError, HostProfile, NegotiatedNoteDialect, PortLayout,
-};
+use crate::host::{AudioThreadGuard, CodebeatHost, CodebeatHostShared};
+use crate::mixer::TrackMixer;
+use crate::types::{AudioBuffers, AudioError, HostProfile, NegotiatedNoteDialect, PortLayout};
+use clack_common::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
+use clack_extensions::params::PluginParams;
+use clack_host::prelude::*;
 
-/// Negotiated note input port used for M1 note dispatch.
+/// Negotiated note input port used for note dispatch.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NoteInputConfig {
     pub port_index: u16,
@@ -29,6 +29,12 @@ pub trait PluginProcessor: Send {
 
     /// Declared port layout, used for buffer allocation.
     fn port_layout(&self) -> PortLayout;
+
+    /// Updates the track mixer applied during the mix stage.
+    fn set_mixer(&mut self, mixer: TrackMixer);
+
+    /// Returns the current track mixer.
+    fn mixer(&self) -> TrackMixer;
 }
 
 /// A started CLAP plugin plus all host-owned buffers it needs.
@@ -45,9 +51,12 @@ pub struct ClapPluginProcessor {
     output_events: EventBuffer,
     max_frames: usize,
     profile: HostProfile,
+    mixer: TrackMixer,
+    shared: CodebeatHostShared,
 }
 
 impl ClapPluginProcessor {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         started: StartedPluginAudioProcessor<CodebeatHost>,
         layout: PortLayout,
@@ -55,6 +64,8 @@ impl ClapPluginProcessor {
         note_input: Option<NoteInputConfig>,
         max_frames: usize,
         profile: HostProfile,
+        mixer: TrackMixer,
+        shared: CodebeatHostShared,
     ) -> Self {
         let input_audio_ports = layout
             .audio_inputs
@@ -96,6 +107,8 @@ impl ClapPluginProcessor {
             output_events: EventBuffer::with_capacity(64),
             max_frames,
             profile,
+            mixer,
+            shared,
         }
     }
 
@@ -122,6 +135,8 @@ impl PluginProcessor for ClapPluginProcessor {
             return Ok(());
         }
 
+        let _audio_thread_guard = AudioThreadGuard::enter();
+
         let Self {
             started,
             layout: _,
@@ -135,8 +150,27 @@ impl PluginProcessor for ClapPluginProcessor {
             output_events,
             max_frames: _,
             profile: _,
+            mixer,
+            shared,
         } = self;
         let note_input = *note_input;
+
+        // Service a pending params.flush request from the plugin before
+        // processing event changes for this block.
+        if shared.take_params_flush_requested() {
+            input_events.clear();
+            output_events.clear();
+            let input_events_view = input_events.as_input();
+            let mut output_events_view = output_events.as_output();
+            let params = started.plugin_handle().get_extension::<PluginParams>();
+            if let Some(params) = params {
+                params.flush_active(
+                    &mut started.plugin_handle(),
+                    &input_events_view,
+                    &mut output_events_view,
+                );
+            }
+        }
 
         // Zero host-owned output buffers for this block.
         for port in output_audio_ports.iter_mut() {
@@ -148,15 +182,24 @@ impl PluginProcessor for ClapPluginProcessor {
         // Fill input event buffer with events falling in this block.
         input_events.clear();
         let block_end = block_start + n_frames as u64;
-        if let Some(cfg) = note_input {
-            for event in events {
-                if event.frame < block_start || event.frame >= block_end {
-                    continue;
+        for event in events {
+            if event.frame < block_start || event.frame >= block_end {
+                continue;
+            }
+            let time = (event.frame - block_start) as u32;
+            match event.kind {
+                EventKind::ParamValue { id, value } => {
+                    if let Some(id) = ClapId::from_raw(id) {
+                        let clap_event = ParamValueEvent::new(time, id, Pckn::match_all(), value);
+                        input_events.push(&clap_event);
+                    }
                 }
-                let time = (event.frame - block_start) as u32;
-                match cfg.dialect {
-                    NegotiatedNoteDialect::Clap => match event.kind {
-                        EventKind::NoteOn { key, velocity } => {
+                EventKind::NoteOn { key, velocity } => {
+                    let Some(cfg) = note_input else {
+                        continue;
+                    };
+                    match cfg.dialect {
+                        NegotiatedNoteDialect::Clap => {
                             let clap_event = NoteOnEvent::new(
                                 time,
                                 Pckn::new(cfg.port_index, 0u16, key as u16, 0u32),
@@ -164,17 +207,7 @@ impl PluginProcessor for ClapPluginProcessor {
                             );
                             input_events.push(&clap_event);
                         }
-                        EventKind::NoteOff { key, velocity } => {
-                            let clap_event = NoteOffEvent::new(
-                                time,
-                                Pckn::new(cfg.port_index, 0u16, key as u16, 0u32),
-                                f64::from(velocity.clamp(0.0, 1.0)),
-                            );
-                            input_events.push(&clap_event);
-                        }
-                    },
-                    NegotiatedNoteDialect::Midi => match event.kind {
-                        EventKind::NoteOn { key, velocity } => {
+                        NegotiatedNoteDialect::Midi => {
                             let vel = ((velocity.clamp(0.0, 1.0) * 127.0).round() as u8).max(1);
                             let midi_event = MidiEvent::new(
                                 time,
@@ -183,12 +216,27 @@ impl PluginProcessor for ClapPluginProcessor {
                             );
                             input_events.push(&midi_event);
                         }
-                        EventKind::NoteOff { key, .. } => {
+                    }
+                }
+                EventKind::NoteOff { key, velocity } => {
+                    let Some(cfg) = note_input else {
+                        continue;
+                    };
+                    match cfg.dialect {
+                        NegotiatedNoteDialect::Clap => {
+                            let clap_event = NoteOffEvent::new(
+                                time,
+                                Pckn::new(cfg.port_index, 0u16, key as u16, 0u32),
+                                f64::from(velocity.clamp(0.0, 1.0)),
+                            );
+                            input_events.push(&clap_event);
+                        }
+                        NegotiatedNoteDialect::Midi => {
                             let midi_event =
                                 MidiEvent::new(time, cfg.port_index, [0x80, key & 0x7f, 0]);
                             input_events.push(&midi_event);
                         }
-                    },
+                    }
                 }
             }
         }
@@ -225,36 +273,11 @@ impl PluginProcessor for ClapPluginProcessor {
             )
             .map_err(|e| AudioError::ProcessingFailed(format!("{e:?}")))?;
 
-        // Sum the main output port into the master planar buffer (stereo).
+        // Mix the main output port into the master planar buffer.
         let Some(main_port) = output_audio_ports.get(*main_output_index) else {
             return Ok(());
         };
-        if main_port.is_empty() || audio.channel_count() == 0 {
-            return Ok(());
-        }
-
-        if main_port.len() == 1 {
-            let src = &main_port[0][..n_frames];
-            let dst = audio.channel_mut(0);
-            for (d, s) in dst[..n_frames].iter_mut().zip(src) {
-                *d += *s;
-            }
-            if audio.channel_count() >= 2 {
-                let dst = audio.channel_mut(1);
-                for (d, s) in dst[..n_frames].iter_mut().zip(src) {
-                    *d += *s;
-                }
-            }
-        } else {
-            let channels_to_mix = main_port.len().min(audio.channel_count()).min(2);
-            for (channel_index, channel_samples) in main_port.iter().enumerate().take(channels_to_mix) {
-                let src = &channel_samples[..n_frames];
-                let dst = audio.channel_mut(channel_index);
-                for (d, s) in dst[..n_frames].iter_mut().zip(src) {
-                    *d += *s;
-                }
-            }
-        }
+        mixer.mix_into(main_port.as_slice(), audio, n_frames);
 
         Ok(())
     }
@@ -265,5 +288,13 @@ impl PluginProcessor for ClapPluginProcessor {
 
     fn port_layout(&self) -> PortLayout {
         self.layout.clone()
+    }
+
+    fn set_mixer(&mut self, mixer: TrackMixer) {
+        self.mixer = mixer;
+    }
+
+    fn mixer(&self) -> TrackMixer {
+        self.mixer
     }
 }
