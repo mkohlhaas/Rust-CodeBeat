@@ -117,6 +117,22 @@ Verified on this machine by scanning the installed bundles. The lists are the wr
 
 **Bundle forms.** A bundle path may be a shared object (`Surge XT.clap`) or a directory holding several plugins (`Cardinal.clap` contains `Cardinal`, `CardinalSynth` and `CardinalFX`). Both are supported; `plugin_id` selects inside a bundle and defaults to the first plugin.
 
+**Installed plugin check (2026-12-22).** Every locally installed bundle was checked with `clap-info` and with `codebeat params`, `codebeat save_state`, and `codebeat play --duration … --no-connect`. All nine plugins load, process, expose parameters, and save state without host errors or `HOST_MISBEHAVING`:
+
+| Bundle / plugin | Wrapper | Observed |
+|---|---|---|
+| `Dexed.clap` / `com.digital-suburban.dexed` | JUCE | 156 params; 0 in / 1 stereo out; note input works |
+| `Stochas.clap` / `org.surge-synth-team.stochas` | JUCE | 56 params; note-effect sequencer (note in/out); loads and processes; note output needs track routing to drive a synth (M12) |
+| `Surge XT.clap` / `org.surge-synth-team.surge-xt` | JUCE | 775 params; stereo instrument plus scene outputs; main output selected |
+| `Surge XT Effects.clap` / `org.surge-synth-team.surge-xt-fx` | JUCE | 13 params; audio effect (2 in / 1 out) with no note input; needs audio-input routing to act as an insert (M12) |
+| `Cardinal.clap/Cardinal.clap` / `studio.kx.distrho.cardinal` | DPF | 4 stereo in / 4 stereo out; 39 exposed parameter slots by default (patch-dependent) |
+| `Cardinal.clap/CardinalSynth.clap` / `studio.kx.distrho.cardinal#synth` | DPF | stereo instrument; 39 parameter slots by default (patch-dependent) |
+| `Cardinal.clap/CardinalFX.clap` / `studio.kx.distrho.cardinal#fx` | DPF | stereo audio effect; 39 parameter slots by default; needs audio-input routing (M12) |
+| `Odin2.clap` / `com.thewavewarden.odin2` | JUCE-style extension set | 258 params; loads, processes and saves state; 17 extensions requested, 7 unimplemented and `NULL`-logged |
+| `~/.clap/u-he/TyrellN6.64.clap` / `com.u-he.TyrellN6` | custom u-he CLAP | 94 params; loads, processes and saves state; 25 extensions requested, 15 unimplemented and `NULL`-logged; outside the JUCE/DPF wrapper guarantee |
+
+`Cardinal` parameter names and ranges can change with the loaded patch, so aliases are resolved against the live `param_list` for that track's loaded state. `Stochas`, `Surge XT Effects`, and `CardinalFX` are supported at the host/plugin level now; using them as sequencers or inserts in a project requires the routing work in M12.
+
 ### Quantization profile (measured, not queried)
 
 CLAP provides no way to ask a plugin whether it quantizes events internally, and several do: Surge XT runs events on a 32-sample grid anchored at stream start and rounds down (verified in its source). The host therefore keeps a profile per plugin, produced by **measurement**:
@@ -145,7 +161,8 @@ Crate layout: `clap-host` is the audio-host library; `codebeat` is the binary an
 
 | Responsibility | Details |
 |---|---|
-| YAML compiler/validator | Parses the project YAML file, validates aliases against the CLAP parameter catalog, produces source-spanned diagnostics |
+| YAML compiler/validator | Parses the project YAML file, validates structure/references and track aliases/parameter values against the CLAP parameter catalog, produces source-spanned diagnostics |
+| Parameter bindings | Resolves each track's `aliases` and `params` to CLAP parameter IDs via `param_list`, validates ranges/flags, and emits `ScheduledEvent::ParamValue` events after `load_state` |
 | Clip compiler | Pure-Rust implementation of Scribbletune's clip approach: expands notes/pattern/subdiv/shuffle/sizzle/accent into frame-stamped `ScheduledEvent`s; reports source spans |
 | Musical clock | Owns cycle position (`cps`), maps cycles ↔ absolute frames, emits cycle boundaries |
 | Scene/arrangement state machine | Holds active scene, queued launches, follow actions, arrangement playhead |
@@ -251,21 +268,25 @@ mixer:
 tracks:
   drums:
     plugin: /usr/lib/clap/example.clap    # explicit bundle path
+    plugin_id: com.example.drums           # optional; defaults to first plugin in bundle
     patch: patches/909-kit                  # project-relative patch, decoded before load_state
     gain: 0.9
     pan: 0.0
     mute: false
     aliases:
-      cutoff: filter/1/cutoff               # resolved to a CLAP parameter ID
+      cutoff: filter/1/cutoff               # parameter reference (see below)
   bass:
-    plugin: /usr/lib/clap/example.clap
+    plugin: /usr/lib/clap/Surge XT.clap
     patch: patches/acid-bass
     gain: 0.8
     pan: 0.0
     mute: false
     aliases:
-      cutoff: filter/1/cutoff
-      drive: waveshaper/drive
+      cutoff: /A Filters//A Filter 1 Cutoff  # exact path from `codebeat params`
+      resonance: 8095466                     # or a numeric CLAP parameter ID
+    params:
+      cutoff: 0.35                           # plain CLAP value in [min, max]
+      resonance: 0.7
   lead:
     plugin: /usr/lib/clap/example.clap
     patch: patches/lead
@@ -273,6 +294,14 @@ tracks:
     pan: 0.0
     mute: false
 ```
+
+### Parameter bindings
+
+- **Catalog:** loading a track's plugin yields its CLAP parameter catalog via `host.param_list(track)` (`id`, `name`, `module`, `min`, `max`, `default`, `flags`). `codebeat params <bundle> [--plugin-id <id>]` prints the same catalog for authoring: ID, `module/name` path, current value, min/max/default, flags. Catalog entries can depend on the loaded patch (notably Cardinal), so resolution uses the track's plugin and patch.
+- **`aliases`:** maps a track-local human name to a parameter reference. A reference is a numeric CLAP parameter ID, the exact `module/name` path as printed by `codebeat params`, or a bare `name` only when it matches exactly one parameter in the catalog. Unknown or ambiguous references are compile errors with source spans and candidate paths.
+- **`params`:** mapping of parameter name/reference to value. Keys resolve through the track's `aliases` first, otherwise by the same reference rules. Values are **plain CLAP values in `[min_value, max_value]`**, not normalized `0..1` (`Tyrell/Cutoff` is 30..150; Dexed `Cutoff` is 0..1). Out-of-range values and read-only parameters are errors; stepped parameters are passed through and quantized by the plugin.
+- **Precedence and timing:** a track's `patch` (`state.load`) is applied first, then `params` override it; omitted parameters keep the patch/plugin value. Values compile to frame-stamped `ScheduledEvent::ParamValue` events: applied at the first block after activation on initial load, and at the next cycle boundary on hot reload. A change that only edits parameter values schedules events without rebuilding the plugin; plugin/plugin-ID/patch changes rebuild the track at the boundary.
+- **Validation split:** structural, clip, scene, and reference validation never load plugins. Alias/range validation needs the plugin catalog and runs in `codebeat validate` (headless plugin load, no JACK) and in the LSP as a debounced/cached check; both use the same diagnostics and spans. The host itself never resolves aliases (§9).
 
 ### Clips
 
@@ -400,10 +429,10 @@ Patch files are decoded into opaque bytes before `load_state`; the host only cal
 
 ### 8.1 Editor integration: LSP server
 
-Neovim (and any LSP-capable editor) integrates through `codebeat lsp --stdio`, a Rust JSON-RPC Language Server Protocol server over stdio. It reuses the YAML compiler and validator (see §4.1) so editor diagnostics and `codebeat validate` agree.
+Neovim (and any LSP-capable editor) integrates through `codebeat lsp --stdio`, a Rust JSON-RPC Language Server Protocol server over stdio. `lsp` is an always-built subcommand, not a global `--lsp` flag: it is a separate long-lived process mode with its own lifecycle, mutually exclusive with playing or running the TUI. `--stdio` is the only transport in v1 (plain `codebeat lsp` may default to stdio). It reuses the YAML compiler and validator (see §4.1) so editor diagnostics and `codebeat validate` agree; plugin-catalog checks run debounced/cached (see §5, Parameter bindings).
 
 - **Lifecycle:** compile the current buffer text in memory on `didOpen`, `didChange`, and `didSave`; publish diagnostics with line/column positions converted from byte spans to LSP UTF-16 positions. Unsaved edits are validated independently and never reach the audio engine.
-- **Diagnostics:** YAML syntax and schema errors, duplicate track/clip/scene names, unknown track/clip/scene references, missing required fields, invalid clip properties (pattern characters, nested brackets, `subdiv`, note names, `sizzle`, `randomNotes`, `accent`), and alias/plugin validation errors available from the shared compiler.
+- **Diagnostics:** YAML syntax and schema errors, duplicate track/clip/scene names, unknown track/clip/scene references, missing required fields, invalid clip properties (pattern characters, nested brackets, `subdiv`, note names, `sizzle`, `randomNotes`, `accent`), and parameter/plugin validation errors (unknown or ambiguous parameter aliases, out-of-range values, read-only parameters) available from the shared compiler.
 - **Completion:** schema keys and enum values, track/clip/scene names where references are expected, note names, and clip property values.
 - **Hover, document symbols, go-to-definition:** hover help for project schema keys and clip fields; document symbols for tracks, clips, and scenes; go-to-definition for clip, track, and scene references.
 - **Editor coupling:** no custom Neovim Lua plugin is required beyond configuring the built-in LSP client (for example, `vim.lsp.config('codebeat', { cmd = { 'codebeat', 'lsp', '--stdio' }, filetypes = { 'yaml' }, root_markers = { '*.yaml' } })` and `vim.lsp.enable('codebeat')`).
@@ -472,36 +501,76 @@ Neovim (and any LSP-capable editor) integrates through `codebeat lsp --stdio`, a
 - Core 7 + main-loop set; `NULL`-and-log for every unimplemented extension
 - Done when every installed JUCE and DPF plugin loads and plays, and its extension requests appear in the log
 
-### M5 — Control plane and Scribbletune clip compiler
-- YAML compiler/validator with source spans, including clip/property diagnostics
-- Clip compiler: Scribbletune-style notes/pattern/subdiv/shuffle/sizzle/accent/randomNotes/seed and worked example in §4.3
-- Musical clock: cycles ↔ frames, tempo epochs, cycle boundaries
-- `codebeat play project.yaml` with scenes, no hot reload yet
-- `codebeat validate project.yaml` using the same diagnostics as the LSP
-- Session grid only; Arrangement deferred
+### M5 — Project YAML schema and validator
+- Typed project model (session, mixer, tracks, clips, scenes) parsed with source spans
+- Structural/semantic validation: required fields, duplicate names, unknown track/clip/scene references
+- Shared diagnostic type with byte spans and a UTF-16 conversion helper for LSP
+- `codebeat validate project.yaml` exits nonzero on errors and prints spans; syntax/structure only (plugin-catalog checks land in M6)
+- Fixture tests for valid/invalid projects
 
-### M6 — Live engine
-- fsnotify debounce, hot reload at the next cycle boundary
-- Lookahead horizon `min(lookahead, next_boundary)`; prepare-then-publish graph swap
-- Enforce the real-time contract (no allocation, locks, I/O, logging, or panics on the audio thread)
-- Follow actions; panic via `CLAP_EVENT_NOTE_CHOKE`
-- No Unix socket/NDJSON state stream in v1
+### M6 — Parameter bindings and catalog
+- Track `aliases`/`params` resolution against `param_list`: numeric ID, exact `module/name`, unique bare name; unknown/ambiguous errors with spans
+- Validate plain values against min/max and read-only flags; patch < params precedence
+- Compile track params into frame-stamped `ScheduledEvent::ParamValue` events after `load_state`; tests across Dexed, Surge XT, Cardinal and TyrellN6
+- `codebeat validate` plugin-catalog checks (headless plugin instance, no JACK); same diagnostics shared with the LSP
 
-### M7 — Mandatory Rust TUI
-- `codebeat tui project.yaml`: engine and TUI in one process with direct Rust state/control
-- Session grid with active/queued highlights, now-playing and transport status
-- Scene/clip/track launches, play/stop, panic, track/master mixer controls
-- Keyboard controls and mouse-clickable regions; terminal split/SSH friendly
+### M7 — Scribbletune clip compiler
+- Pure-Rust expansion of notes/chords, pattern grammar `x - _ R [...]`, `subdiv`, `shuffle`, `sizzle`/`sizzleReps`, `accent`/`amp`/`accentLow`, `randomNotes`, `cycles`
+- Deterministic RNG from `seed` or hash of clip name + absolute iteration index
+- Clip-relative event timeline and source-span errors for bad patterns/properties; tests for the worked examples in §4.3
+- No clock or JACK yet
 
-### M8 — LSP server
-- `codebeat lsp --stdio`: JSON-RPC LSP over stdio sharing the YAML compiler/spans
-- Diagnostics on open/change/save, completion, hover, document symbols, go-to-definition
-- Documented Neovim native-LSP configuration; no Lua UI plugin, in-buffer highlights, panels, keymaps/buttons, or playback state stream
+### M8 — Musical clock and event scheduler
+- Cycles ↔ frames mapping, tempo epochs, fixed 4/4, cycle boundaries
+- Lookahead horizon `min(lookahead, next_boundary)`; `never_early` compensation using the measured `HostProfile`; late-event detection
+- Merge clip note events and parameter events per block; offline tests with synthetic frame clocks
+- No hot reload yet
 
-### M9 — Polish
+### M9 — Multi-track project playback
+- Instantiate project tracks (bundle, `plugin_id`, patch, params, mixer) and master limiter
+- JACK startup; `codebeat play project.yaml` headless plays the `start` scene with its clips, initial parameters and mixer; clean shutdown
+- Session grid only; no live scene switching yet
+- Done when a YAML project plays through installed synths on PipeWire-JACK
+
+### M10 — Session state and live launch controls
+- Session state machine: active/queued clips, transport play/stop, scene/clip/track launch, quantization (`none`, `1/4`, `1 cycle`, `4 cycles`)
+- Follow actions, panic via `CLAP_EVENT_NOTE_CHOKE`, in-process control API methods
+- Mixer changes via direct calls; tests offline/no-connect; no TUI yet
+
+### M11 — Hot reload and atomic graph swap
+- fsnotify parent-directory watcher and debounce; compile current file, keep old session playing if invalid
+- Apply at next cycle boundary with the lookahead horizon; prepare-then-publish track/plugin swap; reclaim old graph off-thread
+- Parameter-only edits schedule `ParamValue` events without rebuilding the plugin; enforce the real-time contract (no allocation, locks, I/O, logging, or panics on the audio thread)
+
+### M12 — Effects and note routing
+- Audio-input routing / per-track plugin chains (inserts) so audio effects (`Surge XT Effects`, `CardinalFX`) can process track audio
+- Route note output from note-effect plugins (`Stochas`) to target tracks; YAML schema for chains/routing and validation
+- Done when an installed effect and Stochas can be used in a project
+
+### M13 — Mandatory Rust TUI: session view
+- `codebeat tui project.yaml`: engine and TUI in one process, using `ratatui` + `crossterm`
+- Read-only Session grid (active/queued highlights), now-playing and transport status, errors/status line
+- Clean terminal setup/teardown; usable in a terminal split, `:terminal`, or over SSH
+
+### M14 — Mandatory Rust TUI: controls
+- Keyboard and mouse-clickable controls for scene/clip/track launch, play/stop, panic, track gain/pan/mute, master gain/mute
+- Scene `key:` bindings; local help/overlays; `Esc` has no audio action in the TUI
+- Same-process direct Rust control calls; no socket
+
+### M15 — LSP diagnostics and lifecycle
+- `codebeat lsp --stdio`: JSON-RPC framing, initialize/shutdown, didOpen/didChange/didSave, UTF-16 span conversion
+- Publish diagnostics from the shared pure validator immediately; debounced/cached plugin-catalog parameter diagnostics
+- Native Neovim LSP configuration documented; no Lua UI plugin or playback control
+
+### M16 — LSP language features
+- Completion (schema keys/enums, track/clip/scene names, note names, clip property values, parameter aliases)
+- Hover docs, document symbols (tracks/clips/scenes), go-to-definition for track/clip/scene and parameter references
+- Protocol tests using JSON-RPC fixtures
+
+### M17 — Polish
 - `codebeat scan` (optional bundle discovery)
 - Host supervision/restart with state restore
-- Documentation and example project YAML
+- Documentation and example project YAML; optional browser monitor remains out of scope
 
 ---
 
@@ -510,7 +579,8 @@ Neovim (and any LSP-capable editor) integrates through `codebeat lsp --stdio`, a
 - Rust 1.100.1 / cargo 1.100.1, gcc, pkg-config
 - PipeWire 1.6.12 running; clock 48 kHz, quantum 1024 (min 32, max 2048); JACK via PipeWire-jack (`jack` pkg-config 3.1612.0)
 - PipeWire tools (`pw-link`, `pw-cli`, `pw-dump`, `pw-record`, `pw-metadata`)
-- Installed CLAP bundles: `Surge XT.clap`, `Surge XT Effects.clap`, `Dexed.clap`, `Stochas.clap` (JUCE); `Cardinal.clap/` directory with `Cardinal`, `CardinalSynth`, `CardinalFX` (DPF)
+- Installed CLAP bundles: `Surge XT.clap`, `Surge XT Effects.clap`, `Dexed.clap`, `Stochas.clap`, `Odin2.clap` (JUCE/JUCE-style); `Cardinal.clap/` directory with `Cardinal`, `CardinalSynth`, `CardinalFX` (DPF); `~/.clap/u-he/TyrellN6.64.clap` (custom u-he)
+- `clap-info` CLI installed for scanning/validating bundles
 - Implemented crates: `clack-host 0.2` (vendored patch), `clack-extensions 0.2`, `jack 0.14`
 - Planned UI/editor crates (pure Rust): `ratatui` + `crossterm` for the TUI; `lsp-server` + `lsp-types` for LSP over stdio
 
@@ -529,8 +599,11 @@ None remain open.
 - **Session vs Arrangement:** Session grid only for v1; Arrangement post-v1.
 - **First milestone:** audible via JACK (load Surge XT, play a note through PipeWire-JACK).
 - **Patches:** opaque CLAP state bytes; no `.fxp`/`.sub3` decoding.
+- **Parameter YAML:** per-track `aliases` and `params`. References resolve by numeric CLAP ID, exact `module/name` path, or unique bare name against the plugin's live `param_list`; values are plain CLAP values in `[min, max]` (not normalized). `patch` state loads first and `params` override it. Parameter changes are frame-stamped `ParamValue` events; value-only edits do not rebuild the plugin. The host never resolves aliases.
+- **Installed plugin coverage:** all nine installed plugins load, process, expose parameters, and save state. `Stochas` (note-effect), `Surge XT Effects`, and `CardinalFX` (audio effects) need audio/note routing before they are useful in a project; that is M12. `Odin2` and custom-wrapper `TyrellN6` are smoke-tested but outside the JUCE/DPF wrapper guarantee.
+- **LSP CLI:** `codebeat lsp --stdio` is an always-built subcommand, not a global `--lsp` flag; stdio is the only transport in v1. It is a separate process from playback and never controls the engine.
 - **Editor integration:** Neovim and other editors use the LSP server `codebeat lsp --stdio` for language intelligence only (diagnostics, completion, hover, document symbols, go-to-definition). No Neovim Lua UI plugin, revision-guarded in-buffer highlights, Now Playing/Session grid panels, editor keymaps/buttons, or playback state stream.
-- **UI order:** the Rust TUI is mandatory and is the primary live UI (M7); the LSP server follows (M8). The TUI keeps its own playback key controls and clickable regions.
+- **UI order:** the Rust TUI is mandatory and is the primary live UI (M13–M14); the LSP server follows (M15–M16). The TUI keeps its own playback key controls and clickable regions.
 - **Playback control transport:** no Unix socket/NDJSON protocol in v1. The CLI and TUI call the in-process Rust API directly; `codebeat play project.yaml` is headless.
 - **Note port dialect:** negotiated per port from `clap_note_port_info.supported_dialects` — use `preferred_dialect` if supported, otherwise CLAP dialect if offered, otherwise MIDI. MIDI here is only a CLAP note-event encoding (no external MIDI in v1); SysEx, MIDI 2 and MPE are unused.
 - **Timing policy:** exact-frame events plus the measured `HostProfile`, compensated per track with `never_early` (`ceil`); `nearest` is the opt-out.
