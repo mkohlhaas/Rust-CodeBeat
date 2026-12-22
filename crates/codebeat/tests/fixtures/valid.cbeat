@@ -1,0 +1,85 @@
+session:
+  cps: 0.5625
+  quantize: 1 cycle
+  autoplay: true
+  start: intro
+
+mixer:
+  master_gain: 1.0
+  master_mute: false
+
+tracks:
+  drums:
+    plugin: /usr/lib/clap/example.clap
+    patch: patches/909-kit.state
+    gain: 0.9
+    pan: 0.0
+    mute: false
+    aliases:
+      cutoff: filter/1/cutoff
+    params:
+      cutoff: 0.35
+  bass:
+    plugin: /usr/lib/clap/Surge XT.clap
+    plugin_id: com.surge-synth-team.surge-xt
+    patch: patches/acid-bass.state
+    gain: 0.8
+    pan: 0.0
+    mute: false
+    aliases:
+      cutoff: /A Filters//A Filter 1 Cutoff
+      resonance: 8095466
+    params:
+      resonance: 0.7
+
+clips:
+  kick:
+    track: drums
+    notes: C1
+    pattern: 'x-x-x-x-'
+    subdiv: 8n
+    accent: 'x--x'
+    amp: 100
+    accentLow: 50
+    cycles: 1
+  perc:
+    track: drums
+    notes: [C1, C1, E1, G1]
+    pattern: 'x-x-x-x-'
+    subdiv: 16n
+    sizzle: rampUp
+    sizzleReps: 4
+    cycles: 1
+  acid:
+    track: bass
+    notes: 'C1 E1 G1 C2'
+    pattern: 'x_x_x_x_'
+    subdiv: 8n
+    shuffle: true
+    seed: 7
+    cycles: 4
+  chord:
+    track: bass
+    notes: [[C4, E4, G4], [D4, F4, A4]]
+    pattern: 'x-x-'
+    subdiv: 4n
+
+scenes:
+  intro:
+    key: i
+    clips:
+      drums: [kick]
+    follow:
+      after: 8
+      next: build
+  build:
+    key: b
+    clips:
+      drums: [kick, perc]
+    follow: { after: 8, next: drop }
+  drop:
+    key: d
+    clips:
+      drums: [kick, perc]
+      bass: [acid, chord]
+    follow: { after: 16, next: self }

@@ -3,6 +3,8 @@ use clap_host::{
     ClockInfo, HostClock, HostProfile, MasterBus, MasterMixer, PluginProcessor, Rounding,
     ScheduledEvent, TrackMixer,
 };
+use codebeat::diagnostic::render_diagnostic;
+use codebeat::project::validate_str;
 use profiles::{ProfileSource, ProfileStore};
 use std::error::Error;
 use std::io;
@@ -49,27 +51,72 @@ struct ParamsArgs {
     plugin_id: Option<String>,
 }
 
+struct ValidateArgs {
+    project: PathBuf,
+}
+
 enum Command {
     Play(PlayArgs),
     Probe(ProbeArgs),
     SaveState(SaveStateArgs),
     Params(ParamsArgs),
+    Validate(ValidateArgs),
 }
 
 fn main() {
-    if let Err(err) = run() {
-        eprintln!("codebeat: {err}");
-        std::process::exit(1);
+    match run() {
+        Ok(code) => {
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Err(err) => {
+            eprintln!("codebeat: {err}");
+            std::process::exit(1);
+        }
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
+fn run() -> Result<i32, Box<dyn Error>> {
     match parse_args()? {
-        Command::Play(args) => run_play(args),
-        Command::Probe(args) => run_probe(args),
-        Command::SaveState(args) => run_save_state(args),
-        Command::Params(args) => run_params(args),
+        Command::Play(args) => {
+            run_play(args)?;
+            Ok(0)
+        }
+        Command::Probe(args) => {
+            run_probe(args)?;
+            Ok(0)
+        }
+        Command::SaveState(args) => {
+            run_save_state(args)?;
+            Ok(0)
+        }
+        Command::Params(args) => {
+            run_params(args)?;
+            Ok(0)
+        }
+        Command::Validate(args) => run_validate(args),
     }
+}
+
+fn run_validate(args: ValidateArgs) -> Result<i32, Box<dyn Error>> {
+    let source = std::fs::read_to_string(&args.project).map_err(|err| {
+        cli_error(&format!(
+            "cannot read project file {}: {err}",
+            args.project.display()
+        ))
+    })?;
+    let result = validate_str(&source);
+    if result.is_valid() {
+        println!("{}: ok", args.project.display());
+        return Ok(0);
+    }
+
+    let file_name = args.project.display().to_string();
+    for diagnostic in &result.diagnostics {
+        eprint!("{}", render_diagnostic(&source, &file_name, diagnostic));
+    }
+    Ok(1)
 }
 
 fn default_audio_config() -> AudioConfig {
@@ -327,10 +374,36 @@ fn parse_args() -> Result<Command, Box<dyn Error>> {
         "probe" => Ok(Command::Probe(parse_probe_args(args)?)),
         "save_state" => Ok(Command::SaveState(parse_save_state_args(args)?)),
         "params" => Ok(Command::Params(parse_params_args(args)?)),
+        "validate" => Ok(Command::Validate(parse_validate_args(args)?)),
         other => Err(cli_error(&format!(
-            "unknown command {other:?}; expected `play`, `probe`, `save_state` or `params`"
+            "unknown command {other:?}; expected `play`, `probe`, `save_state`, `params` or `validate`"
         ))),
     }
+}
+
+fn parse_validate_args(args: impl Iterator<Item = String>) -> Result<ValidateArgs, Box<dyn Error>> {
+    let mut project: Option<PathBuf> = None;
+
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                return Err(cli_error(&format!("unknown argument {other:?}")));
+            }
+            other => {
+                if project.is_some() {
+                    return Err(cli_error(&format!("unexpected argument {other:?}")));
+                }
+                project = Some(PathBuf::from(other));
+            }
+        }
+    }
+
+    let project = project.ok_or_else(|| cli_error("validate requires a project file path"))?;
+    Ok(ValidateArgs { project })
 }
 
 fn parse_play_args(args: impl Iterator<Item = String>) -> Result<PlayArgs, Box<dyn Error>> {
@@ -581,6 +654,7 @@ fn usage() -> String {
         "  codebeat probe <bundle> [--plugin-id <id>]",
         "  codebeat save_state <bundle> --output <file> [--plugin-id <id>]",
         "  codebeat params <bundle> [--plugin-id <id>]",
+        "  codebeat validate <project.cbeat>",
     ]
     .join("\n")
 }

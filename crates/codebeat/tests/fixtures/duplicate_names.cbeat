@@ -1,0 +1,14 @@
+session:
+  cps: 0.5625
+  start: intro
+
+tracks:
+  drums:
+    plugin: /usr/lib/clap/example.clap
+  drums:
+    plugin: /usr/lib/clap/other.clap
+
+clips: {}
+scenes:
+  intro:
+    clips: {}

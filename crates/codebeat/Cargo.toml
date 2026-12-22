@@ -8,4 +8,5 @@ license.workspace = true
 clap-host = { path = "../clap-host" }
 jack = "0.14"
 serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "1.3", default-features = false, features = ["deserialize"] }
 toml = "0.8"

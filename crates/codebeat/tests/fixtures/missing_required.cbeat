@@ -1,0 +1,16 @@
+session:
+  cps: 0.5625
+
+tracks:
+  drums:
+    gain: 0.9
+
+clips:
+  kick:
+    track: drums
+    notes: C1
+
+scenes:
+  intro:
+    clips:
+      drums: [kick]

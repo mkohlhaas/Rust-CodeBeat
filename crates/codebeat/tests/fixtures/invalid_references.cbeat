@@ -1,0 +1,23 @@
+session:
+  cps: 0.5625
+  quantize: 1 cycle
+  autoplay: true
+  start: missing_intro
+
+tracks:
+  drums:
+    plugin: /usr/lib/clap/example.clap
+
+clips:
+  kick:
+    track: missing_track
+    notes: C1
+    pattern: 'x-x-'
+
+scenes:
+  intro:
+    key: i
+    clips:
+      drums: [missing_clip]
+      missing_track: [kick]
+    follow: { after: 8, next: missing_next }
