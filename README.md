@@ -6,6 +6,29 @@ This README lists the commands that currently exist (through milestone M5). Proj
 the live Neovim/TUI workflow are designed in [`docs/project-design.md`](docs/project-design.md) but
 are not implemented yet.
 
+## Milestones
+
+| Milestone | Summary | Status |
+|---|---|---|
+| M1 — Audible via JACK | CLAP bundle loading, JACK output, `play --bundle`, hardcoded note sequence | ✅ Done (`9c13dae`) |
+| M2 — Probe and quantization profile | Offline quantization probe, profile cache, timing compensation | ✅ Done (`66ecf72`) |
+| M3 — Mixer, limiter, params, state | Gain/pan/mute, master limiter, parameter listing, state save/load | ✅ Done (`d02e66e`) |
+| M4 — Main-thread event loop and coverage | Timers, fd polling, thread pool, `on_main_thread`, extension logging | ✅ Done (`0bf296b`) |
+| M5 — Project YAML schema and validator | Spanned typed model, static reference validation, `validate`, fixtures/tests | ✅ Done (`0450e87`) |
+| M6 — Parameter bindings and catalog | Resolve aliases/params against plugin catalog, validate ranges, compile param events | ⏳ Not started |
+| M7 — Scribbletune clip compiler | Expand notes/chords, patterns, subdivisions, shuffle, sizzle, accents, randomness | ⏳ Not started |
+| M8 — Musical clock and event scheduler | Cycle/frame mapping, tempo epochs, lookahead scheduling, timing compensation | ⏳ Not started |
+| M9 — Standalone project playback | `codebeat play project.cbeat` headless project playback | ⏳ Not started |
+| M10 — Session state and live launch controls | Active/queued clips, transport, scene/clip launch, follow actions, panic | ⏳ Not started |
+| M11 — Hot reload and atomic graph swap | File watcher, debounce, compile/apply at cycle boundary, safe graph replacement | ⏳ Not started |
+| M12 — Effects and note routing | Audio chains/inserts and note-output routing for effect/note-effect plugins | ⏳ Not started |
+| M13 — Local TUI control endpoint and transport | Private Unix socket protocol, app-spawned TUI frontend | ⏳ Not started |
+| M14 — Mandatory Rust TUI: session view | `ratatui` session grid, now-playing/transport status, errors | ⏳ Not started |
+| M15 — Mandatory Rust TUI: controls | Keyboard/mouse controls for launch, transport, mixer, panic, help | ⏳ Not started |
+| M16 — LSP application host and diagnostics | `codebeat` over stdio, diagnostics, Neovim integration, lifecycle management | ⏳ Not started |
+| M17 — LSP language features | Completion, hover, document symbols, go-to-definition, protocol tests | ⏳ Not started |
+| M18 — Polish | Bundle scan, supervision/restart, docs and example project | ⏳ Not started |
+
 ## Build and run
 
 From the repository root:
